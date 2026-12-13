@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+build/
+*.egg-info/
+dist/
+*.obj
+*.exp
+*.lib
+.pytest_cache/
+.idea/workspace.xml
+

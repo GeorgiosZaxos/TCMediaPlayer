@@ -1,0 +1,11 @@
+LIBRARY TCMediaPlayer
+EXPORTS
+    ListGetDetectString
+    ListLoad
+    ListLoadW
+    ListLoadNext
+    ListLoadNextW
+    ListCloseWindow
+    ListSendCommand
+    ListNotificationReceived
+    ListSetDefaultParams

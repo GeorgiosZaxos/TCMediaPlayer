@@ -1,0 +1,363 @@
+"""Offscreen tests: helpers, IPC dispatch, and real decoding of a generated WAV through Qt Multimedia."""
+
+from __future__ import annotations
+
+import os
+import struct
+import wave
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest  # noqa: E402
+from PyQt6.QtCore import QCoreApplication, QSettings  # noqa: E402
+from PyQt6.QtTest import QTest  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from tc_media_player import MEDIA_EXTENSIONS, build_tc_detect_string  # noqa: E402
+from tc_media_player.ipc_server import TcIpcServer  # noqa: E402
+from tc_media_player.player_window import (  # noqa: E402
+    PlayerWindow,
+    folder_playlist,
+    format_time,
+    parse_lyrics,
+    parse_subtitles,
+    pick_lyrics,
+    save_tag_lyrics,
+    tag_lyrics,
+)
+
+
+@pytest.fixture(scope="session")
+def app(tmp_path_factory):
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path_factory.mktemp("cfg")))
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def no_online_lyrics(monkeypatch):
+    fetched = []
+    monkeypatch.setattr(PlayerWindow, "_fetch_lyrics", lambda self, path, free_text="": fetched.append(free_text or path))
+    return fetched
+
+
+def write_wav(path: Path, seconds: float = 1.0, rate: int = 8000) -> Path:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack("<h", 0) * int(seconds * rate))
+    return path
+
+
+def wait_until(predicate, timeout_ms: int = 5000) -> bool:
+    for _ in range(timeout_ms // 50):
+        if predicate():
+            return True
+        QTest.qWait(50)
+    return predicate()
+
+
+def test_format_time():
+    assert format_time(0) == "0:00"
+    assert format_time(65_000) == "1:05"
+    assert format_time(3_725_000) == "1:02:05"
+
+
+def test_detect_string_covers_all_extensions():
+    detect = build_tc_detect_string()
+    assert detect.count("EXT=") == len(MEDIA_EXTENSIONS)
+    assert 'EXT="MKV"' in detect and 'EXT="FLAC"' in detect
+    assert detect.startswith("MULTIMEDIA & (") and detect.endswith(")")
+    assert len(detect) < 2048  # TC's ListGetDetectString buffer
+
+
+def test_folder_playlist(tmp_path):
+    for name in ("b.mp3", "A.mkv", "notes.txt", "c.FLAC"):
+        (tmp_path / name).write_bytes(b"")
+    assert [p.name for p in folder_playlist(tmp_path / "b.mp3")] == ["A.mkv", "b.mp3", "c.FLAC"]
+
+
+def test_ipc_dispatch(app):
+    ipc = TcIpcServer()
+    got = []
+    ipc.load_file_requested.connect(lambda p: got.append(("load", p)))
+    ipc.resize_requested.connect(lambda w, h: got.append(("resize", w, h)))
+    ipc.close_requested.connect(lambda: got.append(("close",)))
+    for line in ('{"cmd":"LOAD_FILE","path":"C:\\\\x.mkv"}', '{"cmd":"RESIZE","width":3,"height":4}',
+                 '{"cmd":"CLOSE"}', "garbage", "[1]"):
+        ipc.dispatch_message(line)
+    assert got == [("load", "C:\\x.mkv"), ("resize", 3, 4), ("close",)]
+
+
+def test_every_key_fullscreen_and_resize(app, tmp_path):
+    from PyQt6.QtCore import Qt
+
+    k, ctrl = Qt.Key, Qt.KeyboardModifier.ControlModifier
+    first = write_wav(tmp_path / "01.wav", seconds=20)
+    second = write_wav(tmp_path / "02.wav", seconds=20)
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.show()
+    win.load_file(first)
+    assert wait_until(lambda: win.player.duration() > 19_000), win.status.text()
+    calls = []
+    # Dialogs and popup menus block; record that the key reached them instead.
+    win.open_dialog = lambda: calls.append("open")
+    win.show_info = lambda: calls.append("info")
+    win.audio_btn.showMenu = lambda: calls.append("audio")
+    win.snapshot = lambda: calls.append("snap")
+    win.player.hasVideo = lambda: True
+
+    def press(key, mods=Qt.KeyboardModifier.NoModifier):
+        QTest.keyClick(win, key, mods)
+        QTest.qWait(30)
+
+    win.player.pause()
+    press(k.Key_Space)
+    assert win.player.playbackState() == win.player.PlaybackState.PlayingState
+    press(k.Key_K)
+    assert win.player.playbackState() == win.player.PlaybackState.PausedState
+    win.player.setPosition(10_000)
+    press(k.Key_Right)
+    assert wait_until(lambda: win.player.position() >= 14_000)
+    press(k.Key_Left)
+    assert wait_until(lambda: win.player.position() <= 11_000)
+    win.volume.setValue(50)
+    press(k.Key_Up)
+    assert win.volume.value() == 55
+    press(k.Key_Down)
+    assert win.volume.value() == 50
+    press(k.Key_M)
+    assert win.audio.isMuted() is False
+    press(k.Key_M)
+    assert win.audio.isMuted()
+    for key in (k.Key_F, k.Key_Return, k.Key_Enter):
+        press(key)
+        assert wait_until(win.video.isFullScreen), key
+        win.resize(win.width() + 10, win.height())  # relayout must not drop fullscreen
+        QTest.qWait(100)
+        assert win.video.isFullScreen(), key
+        press(key)
+        assert wait_until(lambda: not win.video.isFullScreen()), key
+    press(k.Key_F)
+    press(k.Key_Escape)  # leaves fullscreen, does not close
+    assert wait_until(lambda: not win.video.isFullScreen()) and win.isVisible()
+    press(k.Key_N)
+    assert win.current == second
+    press(k.Key_PageUp)
+    assert win.current == first
+    press(k.Key_PageDown)
+    assert win.current == second
+    press(k.Key_P)
+    assert win.current == first
+    press(k.Key_S)
+    assert win.player.playbackState() == win.player.PlaybackState.StoppedState
+    press(k.Key_BracketRight)
+    assert win.player.playbackRate() == 1.25
+    press(k.Key_BracketLeft)
+    press(k.Key_BracketLeft)
+    assert win.player.playbackRate() == 0.75
+    press(k.Key_Backspace)
+    assert win.player.playbackRate() == 1.0
+    press(k.Key_L)
+    assert win.loop_mode == 1
+    visible = win.playlist_view.isVisible()
+    press(k.Key_L, ctrl)
+    assert win.playlist_view.isVisible() is not visible and win.loop_mode == 1
+    press(k.Key_H)
+    assert win.shuffle_btn.isChecked()
+    press(k.Key_A)
+    assert win.aspect_index == 1
+    press(k.Key_V)  # no subtitle tracks in a WAV: must not raise
+    press(k.Key_I)
+    press(k.Key_O, ctrl)
+    press(k.Key_A, ctrl)
+    press(k.Key_S, ctrl)
+    assert calls == ["info", "open", "audio", "snap"]
+    win.player.play()
+    assert wait_until(lambda: win.player.duration() > 19_000)
+    press(k.Key_5)
+    assert wait_until(lambda: abs(win.player.position() - 10_000) < 1500)
+    press(k.Key_End)
+    assert wait_until(lambda: win.player.position() >= 18_000)
+    press(k.Key_Home)
+    assert wait_until(lambda: win.player.position() < 1500)
+    win.player.pause()
+    win.player.setPosition(5000)
+    press(k.Key_Period)
+    assert wait_until(lambda: win.player.position() > 5000)
+    press(k.Key_Comma)
+    assert wait_until(lambda: win.player.position() <= 5000)
+    assert win.player.playbackState() == win.player.PlaybackState.PausedState
+    win.resize(500, 300)
+    QTest.qWait(30)
+    assert (win.width(), win.height()) == (500, 300)
+    press(k.Key_Escape)  # standalone: Escape closes
+    assert wait_until(lambda: not win.isVisible())
+    QCoreApplication.processEvents()
+
+
+def test_plays_wav_and_steps_playlist(app, tmp_path):
+    first = write_wav(tmp_path / "01.wav")
+    second = write_wav(tmp_path / "02.wav")
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(first)
+    assert wait_until(lambda: win.player.duration() > 900), win.status.text()
+    assert win.playlist == [first, second]
+    win.play_next()
+    assert win.current == second
+    assert wait_until(lambda: win.player.duration() > 900)
+    win.close()
+    QCoreApplication.processEvents()
+
+
+def test_parse_lyrics():
+    assert parse_lyrics("[ar:Someone]\n[00:01.50]One\n[00:00.20][01:00]Two\n") == [(200, "Two"), (1500, "One"), (60_000, "Two")]
+    assert parse_lyrics("[ti:X]\nHello\n\nWorld") == [(-1, "Hello"), (-1, ""), (-1, "World")]
+
+
+def test_pick_lyrics_prefers_close_duration_and_synced():
+    hits = [
+        {"duration": 300, "syncedLyrics": "[00:01]far"},
+        {"duration": 181, "syncedLyrics": None, "plainLyrics": "near plain"},
+        {"duration": 179, "syncedLyrics": "[00:01]near"},
+        "junk",
+    ]
+    assert pick_lyrics(hits, 180) == "[00:01]near"
+    assert pick_lyrics([{"duration": "x", "plainLyrics": "p"}], 10) == "p"
+    assert pick_lyrics({"error": 1}, 10) == ""
+
+
+def test_audio_lyrics_and_fullscreen(app, tmp_path, no_online_lyrics):
+    from PyQt6.QtCore import Qt
+
+    song = write_wav(tmp_path / "Artist - Song.wav", seconds=10)
+    (tmp_path / "Artist - Song.lrc").write_text("[00:00.00]first line\n[00:05.00]second line\n", encoding="utf-8")
+    bare = write_wav(tmp_path / "Other.wav", seconds=10)
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.show()
+    win.load_file(song)
+    assert wait_until(lambda: win.player.duration() > 9000)
+    assert win.art_page.isVisible() and not win.video.isVisible() and win.lyrics_view.isVisible()
+    win._on_position(6000)
+    assert win._lyric_index == 1 and "second line" in win.lyrics_view.toPlainText()
+    win._on_position(1000)
+    assert win._lyric_index == 0
+    assert no_online_lyrics == []  # a local .lrc wins over the online search
+    QTest.keyClick(win, Qt.Key.Key_F)
+    assert wait_until(win.art_page.isFullScreen)
+    win.resize(win.width() + 10, win.height())  # relayout must not drop fullscreen
+    QTest.qWait(100)
+    assert win.art_page.isFullScreen()
+    QTest.keyClick(win, Qt.Key.Key_Escape)
+    assert wait_until(lambda: not win.art_page.isFullScreen()) and win.isVisible() and not win.art_page.isWindow()
+    win.load_file(bare)
+    assert wait_until(lambda: no_online_lyrics == [bare])
+    assert not win.lyrics_view.isVisible()
+    win.close()
+
+
+def test_show_info_lists_metadata(app, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: shown.append(a[2]))
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(write_wav(tmp_path / "a.wav", seconds=2))
+    assert wait_until(lambda: win.player.duration() > 1500)
+    win.show_info()  # used to crash the process (PyQt6 QMediaMetaData.keys())
+    assert "FileFormat" in shown[0]
+    win.close()
+
+def test_parse_subtitles_srt_and_ass():
+    srt = "1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hello</i>\r\nthere\r\n\r\n2\r\n00:01:00,000 --> 00:01:02,250\r\nBye\r\n"
+    assert parse_subtitles(srt) == [(1500, 3000, "Hello\nthere"), (60_000, 62_250, "Bye")]
+    ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" \
+          "Dialogue: 0,0:00:02.50,0:00:04.00,Default,,0,0,0,,{\\i1}One, two\\Nthree\n"
+    assert parse_subtitles(ass) == [(2500, 4000, "One, two\nthree")]
+
+
+def test_external_subtitles_and_lyrics_search(app, tmp_path, monkeypatch, no_online_lyrics):
+    from PyQt6.QtWidgets import QInputDialog
+
+    clip = write_wav(tmp_path / "Clip.wav", seconds=5)
+    (tmp_path / "Clip.en.srt").write_bytes("1\n00:00:01,000 --> 00:00:02,000\nCaf\u00e9\n".encode("cp1252"))
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(clip)
+    assert wait_until(lambda: win.player.duration() > 4000)
+    win._on_position(1500)
+    assert win.video.videoSink().subtitleText() == "Caf\u00e9"  # cp1252 fallback decoding
+    win.cycle_subtitles()
+    assert win.video.videoSink().subtitleText() == ""
+    win.cycle_subtitles()
+    win._on_position(2500)
+    assert win.video.videoSink().subtitleText() == ""
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **kw: ("Queen - Bohemian Rhapsody", True))
+    win.search_lyrics()
+    assert no_online_lyrics[-1] == "Queen - Bohemian Rhapsody"
+    win.close()
+
+
+def test_lyrics_from_tags(app, tmp_path, no_online_lyrics):
+    from mutagen.id3 import SYLT, USLT
+    from mutagen.wave import WAVE
+
+    plain = write_wav(tmp_path / "plain.wav", seconds=3)
+    tagged = WAVE(plain)
+    tagged.add_tags()
+    tagged.tags.add(USLT(encoding=3, lang="eng", desc="", text="Line one\nLine two"))
+    tagged.save()
+    synced = write_wav(tmp_path / "synced.wav", seconds=3)
+    tagged = WAVE(synced)
+    tagged.add_tags()
+    tagged.tags.add(SYLT(encoding=3, lang="eng", format=2, type=1, text=[("Hi", 500), ("Bye", 61_250)]))
+    tagged.save()
+    assert tag_lyrics(plain) == "Line one\nLine two"
+    assert parse_lyrics(tag_lyrics(synced)) == [(500, "Hi"), (61_250, "Bye")]
+    assert tag_lyrics(tmp_path / "missing.wav") == ""
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(synced)
+    assert wait_until(lambda: win.player.duration() > 2000)
+    assert win.lyrics == [(500, "Hi"), (61_250, "Bye")] and no_online_lyrics == []
+    win.close()
+
+
+def test_save_tag_lyrics(tmp_path):
+    from mutagen.wave import WAVE
+
+    song = write_wav(tmp_path / "s.wav", seconds=1)
+    assert save_tag_lyrics(song, "[00:01.00]Hello")
+    assert tag_lyrics(song) == "[00:01.00]Hello"
+    assert WAVE(song).tags.version[:2] == (2, 3)  # new tags as v2.3 for Windows Explorer
+    assert not save_tag_lyrics(song, "other")  # never overwrites existing lyrics
+    assert tag_lyrics(song) == "[00:01.00]Hello"
+    junk = tmp_path / "junk.mp3"
+    junk.write_bytes(b"not audio")
+    with pytest.raises(Exception):
+        save_tag_lyrics(junk, "x")
+    assert junk.read_bytes() == b"not audio"
+
+
+def test_quits_when_tc_host_window_is_gone(app, monkeypatch):
+    import ctypes
+
+    quits = []
+    monkeypatch.setattr(QApplication, "quit", lambda: quits.append(1))
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    host = user32.CreateWindowExW(0, "STATIC", "host", 0, 0, 0, 50, 50, None, None, None, None)
+    win = PlayerWindow()
+    win.parent_hwnd = host
+    win._check_host()
+    assert quits == []
+    user32.DestroyWindow(ctypes.c_void_p(host))
+    win._check_host()
+    assert quits == [1]
+    win.parent_hwnd = 0
+    win.close()

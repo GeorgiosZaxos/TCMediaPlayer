@@ -1,0 +1,5 @@
+[plugininstall]
+description=TC Media Player (video/audio via Qt Multimedia + FFmpeg)
+type=wlx
+file=TCMediaPlayer.wlx64
+defaultdir=TCMediaPlayer
