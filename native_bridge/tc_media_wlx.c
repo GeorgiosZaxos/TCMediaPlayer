@@ -150,6 +150,18 @@ static const WCHAR* HOST_CLASS = L"TCMediaPlayerHost";
 
 /* Our own child window inside the Lister: TC sizes it, Python docks into it, we forward resizes. */
 static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const WCHAR* note = (const WCHAR*)GetPropW(hwnd, L"TCMediaPlayerNote");
+    if (msg == WM_PAINT && note != NULL) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        InflateRect(&rc, -16, -16);
+        FillRect(dc, &ps.rcPaint, (HBRUSH)(COLOR_WINDOW + 1));
+        DrawTextW(dc, note, -1, &rc, DT_LEFT | DT_TOP | DT_WORDBREAK);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     if (msg == WM_SIZE) {
         PluginSession* session = (PluginSession*)GetPropW(hwnd, L"TCMediaPlayerSession");
         if (session != NULL) {
@@ -180,7 +192,8 @@ static BOOL EnsureHostClass(void) {
     return RegisterClassExW(&wc) != 0;
 }
 
-static void ResolvePathsFromIni(WCHAR* pythonExe, size_t pyLen, WCHAR* viewerScript, size_t scLen) {
+/* FALSE when the Python to run does not exist (setup.cmd not run yet). */
+static BOOL ResolvePathsFromIni(WCHAR* pythonExe, size_t pyLen, WCHAR* viewerScript, size_t scLen) {
     WCHAR iniPath[MAX_PATH];
     _snwprintf_s(iniPath, _countof(iniPath), _TRUNCATE, L"%s\\tc_media_player.ini", g_dllDir);
 
@@ -192,10 +205,11 @@ static void ResolvePathsFromIni(WCHAR* pythonExe, size_t pyLen, WCHAR* viewerScr
     GetPrivateProfileStringW(L"TCMediaPlayer", L"PythonExe", defaultPy, pythonExe, (DWORD)pyLen, iniPath);
     GetPrivateProfileStringW(L"TCMediaPlayer", L"ViewerScript", defaultScript, viewerScript, (DWORD)scLen, iniPath);
 
-    if (GetFileAttributesW(pythonExe) == INVALID_FILE_ATTRIBUTES) {
-        wcscpy_s(pythonExe, pyLen, L"pythonw.exe");
-    }
+    /* No fallback to pythonw.exe on PATH: that Python rarely has PyQt6, and it failed with nothing on screen. */
+    return GetFileAttributesW(pythonExe) != INVALID_FILE_ATTRIBUTES;
 }
+
+static WCHAR g_setupNote[MAX_PATH * 2 + 256];
 
 TC_EXPORT void __stdcall ListGetDetectString(char* DetectString, int maxlen) {
     if (!DetectString || maxlen <= 0) {
@@ -227,7 +241,7 @@ TC_EXPORT HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFl
 
     WCHAR pythonExe[MAX_PATH] = {0};
     WCHAR viewerScript[MAX_PATH] = {0};
-    ResolvePathsFromIni(pythonExe, _countof(pythonExe), viewerScript, _countof(viewerScript));
+    BOOL ready = ResolvePathsFromIni(pythonExe, _countof(pythonExe), viewerScript, _countof(viewerScript));
 
     if (!EnsureHostClass()) {
         return NULL;
@@ -241,6 +255,17 @@ TC_EXPORT HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFl
     );
     if (!host) {
         return NULL;
+    }
+    if (!ready) {
+        _snwprintf_s(
+            g_setupNote, _countof(g_setupNote), _TRUNCATE,
+            L"TCMediaPlayer is not set up yet.\r\n\r\nRun setup.cmd once in:\r\n%s\r\n\r\n"
+            L"It needs Python 3.13 or newer. Python not found: %s",
+            g_dllDir, pythonExe
+        );
+        SetPropW(host, L"TCMediaPlayerNote", (HANDLE)g_setupNote);
+        InvalidateRect(host, NULL, TRUE);
+        return host;
     }
 
     PluginSession* session = (PluginSession*)calloc(1, sizeof(PluginSession));
@@ -343,7 +368,9 @@ TC_EXPORT int __stdcall ListLoadNext(HWND ParentWin, HWND PluginWin, char* FileT
 
 TC_EXPORT void __stdcall ListCloseWindow(HWND ListWin) {
     PluginSession* session = (PluginSession*)GetPropW(ListWin, L"TCMediaPlayerSession");
-    if (!session) {
+    if (!session) {  /* the "run setup.cmd" window has no player behind it */
+        RemovePropW(ListWin, L"TCMediaPlayerNote");
+        DestroyWindow(ListWin);
         return;
     }
     RemovePropW(ListWin, L"TCMediaPlayerSession");
