@@ -17,12 +17,17 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
   servers refuse FFmpeg's user agent or are offline: those entries show "Cannot play", press N for the next
 - Volume and mute; speed from 0.25× to 4×
 - Choose the audio track; embedded subtitle tracks, or `.srt`/`.ass`/`.ssa` files next to the video
+- Download subtitles (**Ctrl+V**): searches OpenSubtitles, Podnapisi, Addic7ed, Gestdown and more at once via
+  [subliminal](https://github.com/Diaoul/subliminal), best matches first; saved as `Movie.en.srt` next to the video
+  (never overwriting an existing file) and shown at once
 - Frame step, aspect modes (fit / crop / stretch), fullscreen
 - Save the current frame as a PNG in your Pictures folder
 - Media info (all metadata tags)
 - Cover art, or title/artist/album, for audio files; fullscreen for audio too
 - Lyrics, synced line by line when timed: from a `.lrc`/`.txt` next to the song, the song's tags, or an
-  online search on [LRCLIB](https://lrclib.net) (sends artist/title). Found lyrics are saved as `.lrc` and
+  online search on [LRCLIB](https://lrclib.net) (sends artist/title); Greek titles LRCLIB lacks come from
+  [stixoi.info](https://stixoi.info) (plain text; automatic only on an exact title match, Y lets you pick).
+  Found lyrics are saved as `.lrc` and
   into the song's tags, never over existing ones
 - Resumes long files where you stopped; remembers volume
 - Drag and drop, Open dialog, standalone use outside TC
@@ -43,7 +48,7 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 | M | Mute |
 | F, Enter, double-click | Fullscreen |
 | A / Ctrl+A | Cycle aspect / audio track menu |
-| V | Cycle subtitles (toggles an external subtitle file) |
+| V / Ctrl+V | Cycle subtitles (toggles an external subtitle file) / download subtitles |
 | Y | Search lyrics |
 | L / H / Ctrl+L | Loop mode / shuffle / playlist panel |
 | I | Media info |
@@ -89,7 +94,7 @@ at this project's `.venv\Scripts\pythonw.exe` and `src\tc_media_player\main.py`,
 
 Install it in either of two ways:
 - **On any PC:** open `dist\TCMediaPlayer_x64_TC_Plugin.zip` in TC and confirm the plugin install. Then run
-  `setup.cmd` once in the plugin folder: it creates a `.venv` there and installs PyQt6 and mutagen
+  `setup.cmd` once in the plugin folder: it creates a `.venv` there and installs PyQt6, mutagen and subliminal
   (needs Python 3.13+). If TC lives under Program Files, run it as administrator.
 - **This PC, from the project:** Configuration → Options → Plugins → Lister plugins → Add, and select
   `dist\TCMediaPlayer\TCMediaPlayer.wlx64`.
@@ -97,7 +102,19 @@ Install it in either of two ways:
 Either way, move TCMediaPlayer above TC's built-in `mmedia` in the Lister plugin list, or mmedia keeps
 opening media files.
 
+## Standalone Windows app
+
+Outside Total Commander, the player also runs without Python installed:
+
+```
+.venv\Scripts\python.exe -m pip install pyinstaller
+.venv\Scripts\python.exe scripts\build_exe.py
+```
+
+This makes `dist\exe\TCMediaPlayer\TCMediaPlayer.exe` (about 135 MB with Qt and FFmpeg). Copy the whole
+`TCMediaPlayer` folder; open files by drag and drop, Ctrl+O, or "Open with".
+
 ## Not included
 
 - Equalizer and audio filters: Qt Multimedia has no API for them
-- Network streams and playlists files (`.m3u`)
+- Android: PyQt6 does not run there

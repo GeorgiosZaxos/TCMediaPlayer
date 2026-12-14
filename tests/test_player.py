@@ -21,12 +21,16 @@ from tc_media_player.player_window import (  # noqa: E402
     PlayerWindow,
     folder_playlist,
     format_time,
+    parse_stixoi_search,
+    parse_stixoi_song,
     parse_lyrics,
     parse_m3u,
     parse_subtitles,
     pick_lyrics,
     save_tag_lyrics,
     tag_lyrics,
+    title_key,
+    unused_path,
 )
 
 
@@ -101,6 +105,50 @@ def test_folder_playlist(tmp_path):
     for name in ("b.mp3", "A.mkv", "notes.txt", "c.FLAC"):
         (tmp_path / name).write_bytes(b"")
     assert [p.name for p in folder_playlist(tmp_path / "b.mp3")] == ["A.mkv", "b.mp3", "c.FLAC"]
+
+
+def test_stixoi_parsing():
+    search = (
+        '<a class="block" href="/songs/22626"><div class="flex"><span><span class="font-medium"><mark>Αν</mark> μ΄ '
+        '<mark>αγαπάς</mark></span><span class="ml-2 text-xs">· <!-- -->Αποστολάκης Σόλων · Βουγιατζής Τάσος</span>'
+        '</span><span class="shrink-0 text-xs">2001</span></div></a><a href="/songs/1">menu</a>'
+    )
+    assert parse_stixoi_search(search) == [("/songs/22626", "Αν μ΄ αγαπάς", "Αποστολάκης Σόλων · Βουγιατζής Τάσος2001")]
+    assert title_key("Αν μ΄ αγαπάς") == title_key("ΑΝ Μ' ΑΓΑΠΑΣ") != title_key("Αν εσύ μ΄ αγαπάς")
+    song = (
+        '<a href="/songs/9">x</a><section id="lyrics"><article>'
+        '<div data-line-index="0"><span class="min-h-[1.5rem] flex-1 whitespace-pre-wrap ">Λόγια &amp; εικόνες</span></div>'
+        '<div data-line-index="1"><span class="min-h-[1.5rem] flex-1 whitespace-pre-wrap "> </span></div>'
+        '<div data-line-index="2"><span class="min-h-[1.5rem] flex-1 whitespace-pre-wrap ">τώρα</span></div>'
+        '</article><span class="whitespace-pre-wrap">comment</span>'
+    )
+    assert parse_stixoi_song(song) == "Λόγια & εικόνες\n\nτώρα"
+    assert parse_stixoi_song("<html>changed layout</html>") == ""
+
+
+def test_greek_lyrics_search_url(app, tmp_path):
+    window = PlayerWindow()
+    urls = []
+    window._get = lambda url, done: urls.append(url.toString())
+    window._fetch_greek_lyrics(tmp_path / "x.mp3", "Αν μ αγαπάς", True)
+    assert urls == ["https://stixoi.info/search?q=Αν μ αγαπάς"]
+
+
+def test_unused_path_never_overwrites(tmp_path):
+    first = tmp_path / "Movie.en.srt"
+    assert unused_path(first) == first
+    first.write_text("mine")
+    (tmp_path / "Movie.en.2.srt").write_text("mine too")
+    assert unused_path(first) == tmp_path / "Movie.en.3.srt"
+
+
+def test_background_result_reaches_gui_thread(app):
+    window = PlayerWindow()
+    got = []
+    window._in_background(lambda: 42, got.append)
+    window._in_background(lambda: 1 / 0, got.append)
+    assert wait_until(lambda: len(got) == 2)
+    assert 42 in got and any(isinstance(r, ZeroDivisionError) for r in got)
 
 
 def test_ipc_dispatch(app):

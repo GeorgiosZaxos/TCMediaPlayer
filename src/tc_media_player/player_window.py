@@ -9,13 +9,15 @@ import html
 import json
 import random
 import re
+import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin
 
 import mutagen
 from mutagen.id3 import USLT
-from PyQt6.QtCore import QEvent, QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery
+from PyQt6.QtCore import QEvent, QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, pyqtSignal
 from PyQt6.QtGui import QAction, QImage, QKeyEvent, QPixmap
 from PyQt6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -56,6 +58,8 @@ ASPECT_MODES = (
 )
 RESUME_MIN_MS = 10_000
 LYRICS_API = "https://lrclib.net/api/search"
+GREEK_LYRICS = "https://stixoi.info"  # LRCLIB has almost no Greek songs
+GREEK = re.compile("[Ͱ-Ͽἀ-῿]")
 LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 SUB_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d+)")
 SUB_EXTENSIONS = ("srt", "ass", "ssa")
@@ -77,6 +81,15 @@ def folder_playlist(path: Path) -> list[Path]:
     if path not in files:
         files.append(path)
     return sorted(files, key=lambda p: p.name.lower())
+
+
+def unused_path(path: Path) -> Path:
+    """`Movie.en.srt`, else `Movie.en.2.srt`, ...: a download never overwrites the user's subtitle file."""
+    base, n = path, 1
+    while path.exists():
+        n += 1
+        path = base.with_name(f"{base.stem}.{n}{base.suffix}")
+    return path
 
 
 def read_text(path: Path) -> str:
@@ -210,6 +223,34 @@ def pick_lyrics(results: object, duration_s: float) -> str:
     return ""
 
 
+def html_text(fragment: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", fragment)).strip()
+
+
+def title_key(text: str) -> str:
+    """Compare titles without accents, case or punctuation: "Αν μ΄ αγαπάς" matches "ΑΝ Μ' ΑΓΑΠΑΣ"."""
+    plain = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return re.sub(r"\W", "", plain.casefold())
+
+
+def parse_stixoi_search(page: str) -> list[tuple[str, str, str]]:
+    """`(song path, title, credits)` hits of a stixoi.info search page (untrusted HTML)."""
+    hits = []
+    for href, body in re.findall(r'<a[^>]+href="(/songs/\d+)"[^>]*>(.*?)</a>', page, re.S):
+        title = re.search(r'class="font-medium">(.*?)</span>(.*)', body, re.S)
+        if title:
+            hits.append((href, html_text(title.group(1)), html_text(title.group(2)).strip("· ")))
+    return hits
+
+
+def parse_stixoi_song(page: str) -> str:
+    """Lyrics of a stixoi.info song page: one span per line, stanza breaks as blank spans."""
+    section = page[page.find('id="lyrics"') :]
+    section = section[: section.find("</article>")]
+    lines = re.findall(r'<span class="[^"]*whitespace-pre-wrap[^"]*">(.*?)</span>', section, re.S)
+    return "\n".join(html_text(line) for line in lines).strip()
+
+
 class SeekSlider(QSlider):
     """Slider that jumps straight to the clicked position."""
 
@@ -224,9 +265,12 @@ class SeekSlider(QSlider):
 
 
 class PlayerWindow(QWidget):
+    _bg_done = pyqtSignal(object, object)  # (callback, result) from a worker thread back to the GUI thread
+
     def __init__(self, parent_hwnd: int = 0) -> None:
         super().__init__()
         self.parent_hwnd = parent_hwnd
+        self._bg_done.connect(lambda done, result: done(result))
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, APP_NAME, APP_NAME)
         self.current: Path | str | None = None  # str: a URL
         self.title = ""
@@ -330,6 +374,7 @@ class PlayerWindow(QWidget):
             self.speed,
             self.audio_btn,
             self.sub_btn,
+            self._button(None, "Download subtitles (Ctrl+V)", self.search_subtitles, "Get subs"),
             self._button(None, "Search lyrics (Y)", self.search_lyrics, "Lyrics"),
             self._button(None, "Save frame as PNG (Ctrl+S)", self.snapshot, "Snapshot"),
             self._button(None, "Media info (I)", self.show_info, "Info"),
@@ -629,16 +674,15 @@ class PlayerWindow(QWidget):
         self._lyrics_message("Searching lyrics…")
         url = QUrl(LYRICS_API)
         url.setQuery(query)
-        request = QNetworkRequest(url)
-        request.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, APP_NAME)
-        reply = self.net.get(request)
-        reply.finished.connect(lambda: self._on_lyrics_reply(reply, path, bool(free_text)))
+        self._get(url, lambda reply: self._on_lyrics_reply(reply, path, free_text))
 
-    def _on_lyrics_reply(self, reply: QNetworkReply, path: Path, manual: bool = False) -> None:
-        reply.deleteLater()
+    def _on_lyrics_reply(self, reply: QNetworkReply, path: Path, free_text: str = "") -> None:
+        manual = bool(free_text)
         if path != self.current or (self.lyrics and not manual):
             return
-        if reply.error() != QNetworkReply.NetworkError.NoError:
+        greek = (free_text or self._song_names(path)[1]).replace(" - ", " ")
+        greek = greek if GREEK.search(greek) else ""
+        if reply.error() != QNetworkReply.NetworkError.NoError and not greek:
             self._lyrics_message(f"Lyrics search failed: {reply.errorString()}")
             return
         try:
@@ -646,9 +690,56 @@ class PlayerWindow(QWidget):
         except ValueError:
             results = None
         text = pick_lyrics(results, self.player.duration() / 1000)
-        if not text:
+        if text:
+            self._use_lyrics(path, text)
+        elif greek:
+            self._fetch_greek_lyrics(path, greek, manual)
+        else:
+            self._lyrics_message("No lyrics found. Press Y (or the Lyrics button) to search by other words.")
+
+    def _get(self, url: QUrl, done) -> None:
+        request = QNetworkRequest(url)
+        request.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, APP_NAME)
+        reply = self.net.get(request)
+        reply.finished.connect(lambda: (reply.deleteLater(), done(reply)))
+
+    def _fetch_greek_lyrics(self, path: Path, query: str, manual: bool) -> None:
+        self._lyrics_message("Searching stixoi.info…")
+        url = QUrl(f"{GREEK_LYRICS}/search")
+        params = QUrlQuery()
+        params.addQueryItem("q", query)
+        url.setQuery(params)
+        self._get(url, lambda reply: self._on_greek_search(reply, path, query, manual))
+
+    def _on_greek_search(self, reply: QNetworkReply, path: Path, query: str, manual: bool) -> None:
+        if path != self.current or (self.lyrics and not manual):
+            return
+        if reply.error() != QNetworkReply.NetworkError.NoError:
+            self._lyrics_message(f"Lyrics search failed: {reply.errorString()}")
+            return
+        hits = parse_stixoi_search(decode_text(bytes(reply.readAll())))
+        if manual and hits:  # the words may be part of a title, an artist or a line: let the user pick
+            labels = [f"{title}  ·  {credits}" for _, title, credits in hits]
+            label, ok = QInputDialog.getItem(self, "Greek lyrics (stixoi.info)", "Song:", labels, 0, False)
+            hits = [hits[labels.index(label)]] if ok else []
+        else:  # automatic: only a song with exactly this title, never a guess
+            hits = [hit for hit in hits if title_key(hit[1]) == title_key(query)]
+        if not hits:
             self._lyrics_message("No lyrics found. Press Y (or the Lyrics button) to search by other words.")
             return
+        self._get(QUrl(GREEK_LYRICS + hits[0][0]), lambda r: self._on_greek_song(r, path, manual))
+
+    def _on_greek_song(self, reply: QNetworkReply, path: Path, manual: bool) -> None:
+        if path != self.current or (self.lyrics and not manual):
+            return
+        if reply.error() != QNetworkReply.NetworkError.NoError:
+            self._lyrics_message(f"Lyrics download failed: {reply.errorString()}")
+        elif text := parse_stixoi_song(decode_text(bytes(reply.readAll()))):
+            self._use_lyrics(path, text)
+        else:
+            self._lyrics_message("The stixoi.info page has no lyrics (its layout may have changed)")
+
+    def _use_lyrics(self, path: Path, text: str) -> None:
         self._show_lyrics(parse_lyrics(text))
         problems = []
         try:  # cache next to the song; "x" never overwrites a user's file
@@ -726,6 +817,82 @@ class PlayerWindow(QWidget):
             nxt = self.player.activeSubtitleTrack() + 1
             self.player.setActiveSubtitleTrack(nxt if nxt < count else -1)
             self._rebuild_track_menus()
+
+    def _in_background(self, work, done) -> None:
+        def run() -> None:
+            try:
+                result = work()
+            except Exception as exc:  # providers raise many types; report it, never kill the player
+                result = exc
+            self._bg_done.emit(done, result)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def search_subtitles(self) -> None:
+        path = self.local
+        if path is None or not self.player.hasVideo():
+            self.status.setText("Subtitles are downloaded for local video files")
+            return
+        langs, ok = QInputDialog.getText(
+            self, "Download subtitles", "Languages (e.g. en, el, pt-BR):", text=self.settings.value("subtitle_languages", "en")
+        )
+        if not ok or not langs.strip():
+            return
+        self.settings.setValue("subtitle_languages", langs.strip())
+        self.status.setText("Searching subtitles…")
+
+        def find():
+            import subliminal  # heavy import, only when asked
+            from babelfish import Language
+
+            if not subliminal.region.is_configured:
+                subliminal.region.configure("dogpile.cache.memory")
+            video = subliminal.refine(subliminal.scan_video(str(path)), refiners=("hash",))
+            languages = {Language.fromietf(code.strip()) for code in langs.split(",") if code.strip()}
+            found = subliminal.list_subtitles({video}, languages)[video]
+            return video, sorted(found, key=lambda s: subliminal.compute_score(s, video), reverse=True)
+
+        self._in_background(find, lambda result: self._on_subtitles_found(path, result))
+
+    def _on_subtitles_found(self, path: Path, result) -> None:
+        if path != self.current:
+            return
+        if isinstance(result, Exception):
+            self.status.setText(f"Subtitle search failed: {result}")
+            return
+        video, found = result
+        if not found:
+            self.status.setText("No subtitles found")
+            return
+        found = found[:40]
+        labels = [f"{i + 1}. [{s.language}] {s.info or s.id}  ({s.provider_name})" for i, s in enumerate(found)]
+        label, ok = QInputDialog.getItem(self, "Download subtitles", "Best matches first:", labels, 0, False)
+        if not ok:
+            return
+        sub = found[labels.index(label)]
+        self.status.setText(f"Downloading subtitles from {sub.provider_name}…")
+
+        def fetch():
+            import subliminal
+
+            subliminal.download_subtitles([sub])
+            if not sub.content or not sub.is_valid():
+                raise ValueError(f"{sub.provider_name} sent no usable file")
+            target = unused_path(Path(sub.get_path(video)))
+            target.write_text(sub.text, encoding="utf-8")
+            return target
+
+        self._in_background(fetch, lambda result: self._on_subtitle_saved(path, result))
+
+    def _on_subtitle_saved(self, path: Path, result) -> None:
+        if isinstance(result, Exception):
+            self.status.setText(f"Subtitle download failed: {result}")
+            return
+        if path != self.current:
+            return
+        self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(result)), True, None
+        self.status.setText(f"{self.title} | subtitles: {result.name} (V toggles)")
+        self._render_subs(self.player.position())
 
     # ----------------------------------------------------------- player events
     def _on_duration(self, duration: int) -> None:
@@ -840,7 +1007,7 @@ class PlayerWindow(QWidget):
             k.Key_L: self.toggle_playlist if ctrl else self.cycle_loop,
             k.Key_H: self.shuffle_btn.toggle,
             k.Key_A: (lambda: self.audio_btn.showMenu()) if ctrl else self.cycle_aspect,
-            k.Key_V: self.cycle_subtitles,
+            k.Key_V: self.search_subtitles if ctrl else self.cycle_subtitles,
             k.Key_I: self.show_info,
             k.Key_Y: self.search_lyrics,
             k.Key_O: self.open_dialog if ctrl else None,

@@ -9,10 +9,10 @@ description = "Total Commander Lister (WLX64) video/audio player built with Pyth
 readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "MIT" }
-dependencies = ["PyQt6>=6.8.0", "mutagen>=1.47"]
+dependencies = ["PyQt6>=6.8.0", "mutagen>=1.47", "subliminal>=2.8"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3.0"]
+dev = ["pytest>=8.3.0", "pyinstaller>=6.10"]
 
 [project.scripts]
 tc-media-player = "tc_media_player.main:main"
