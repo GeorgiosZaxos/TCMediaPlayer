@@ -14,13 +14,15 @@ from PyQt6.QtCore import QCoreApplication, QSettings  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
-from tc_media_player import MEDIA_EXTENSIONS, build_tc_detect_string  # noqa: E402
+from tc_media_player import MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS, build_tc_detect_string  # noqa: E402
+from tc_media_player.epg import m3u_epg_urls, parse_xmltv, pick_epg_urls  # noqa: E402
 from tc_media_player.ipc_server import TcIpcServer  # noqa: E402
 from tc_media_player.player_window import (  # noqa: E402
     PlayerWindow,
     folder_playlist,
     format_time,
     parse_lyrics,
+    parse_m3u,
     parse_subtitles,
     pick_lyrics,
     save_tag_lyrics,
@@ -66,10 +68,33 @@ def test_format_time():
 
 def test_detect_string_covers_all_extensions():
     detect = build_tc_detect_string()
-    assert detect.count("EXT=") == len(MEDIA_EXTENSIONS)
+    assert detect.count("EXT=") == len(MEDIA_EXTENSIONS) + 2 * len(PLAYLIST_EXTENSIONS)
     assert 'EXT="MKV"' in detect and 'EXT="FLAC"' in detect
-    assert detect.startswith("MULTIMEDIA & (") and detect.endswith(")")
+    assert detect.startswith("(MULTIMEDIA & (") and detect.endswith(' | EXT="M3U" | EXT="M3U8"')
     assert len(detect) < 2048  # TC's ListGetDetectString buffer
+
+
+def test_parse_m3u(tmp_path):
+    text = (
+        '#EXTM3U x-tvg-url="a, b"\n'
+        '#EXTINF:-1 tvg-name="A, B" group-title="Greece",ERT 1 \u24c8\n'
+        "https://x.example/live/1.m3u8\n"
+        "#EXTVLCOPT:http-referrer=x\n"
+        "rel/song.mp3\n"
+        "file:///C:/Music/a%20b.flac\n"
+        "\n"
+        "#EXTINF:5,Plain\n"
+        "rtsp://cam/feed\n"
+    )
+    assert parse_m3u(text, tmp_path) == [
+        ("https://x.example/live/1.m3u8", "ERT 1 \u24c8", {"tvg-name": "A, B", "group-title": "Greece"}),
+        (tmp_path / "rel/song.mp3", "song.mp3", {}),
+        (Path("C:/Music/a b.flac"), "a b.flac", {}),
+        ("rtsp://cam/feed", "Plain", {}),
+    ]
+    assert m3u_epg_urls(text) == ["a", "b"]
+    remote = parse_m3u("sub/x.ts\n/abs.ts\n", "https://h.example/lists/tv.m3u")
+    assert [loc for loc, _, _ in remote] == ["https://h.example/lists/sub/x.ts", "https://h.example/abs.ts"]
 
 
 def test_folder_playlist(tmp_path):
@@ -209,6 +234,122 @@ def test_plays_wav_and_steps_playlist(app, tmp_path):
     win.play_next()
     assert win.current == second
     assert wait_until(lambda: win.player.duration() > 900)
+    win.close()
+    QCoreApplication.processEvents()
+
+
+def test_local_m3u_playlist_and_filter(app, tmp_path, no_online_lyrics):
+    from PyQt6.QtCore import Qt
+
+    (tmp_path / "music").mkdir()
+    first = write_wav(tmp_path / "music" / "01.wav")
+    second = write_wav(tmp_path / "music" / "02.wav")
+    hls = tmp_path / "live.m3u8"
+    hls.write_text("#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg1.ts\n", encoding="utf-8")
+    lst = tmp_path / "mix.m3u"
+    lst.write_text(
+        '#EXTM3U\n#EXTINF:1 group-title="Greece",First Song\nmusic/01.wav\n'
+        '#EXTINF:1 group-title="Albania",Second\nmusic/02.wav\nhttp://127.0.0.1:9/radio\n',
+        encoding="utf-8",
+    )
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.show()
+    win.load_file(lst)
+    assert win.playlist == [first, second, "http://127.0.0.1:9/radio"]
+    assert win.current == first and win.title == "First Song"
+    assert wait_until(lambda: win.player.duration() > 900), win.status.text()
+    win.filter.setText("alb")  # matches the group (tooltip), not only the name
+    assert [win.playlist_view.item(i).isHidden() for i in range(3)] == [True, False, True]
+    win.filter.setFocus()
+    QTest.keyClick(win.filter, Qt.Key.Key_N)  # typing in the filter must not skip to the next entry
+    assert win.filter.text() == "albn" and win.current == first
+    win.filter.clear()
+    win.play_next()
+    win.play_next()
+    assert win.current == "http://127.0.0.1:9/radio" and win.local is None
+    assert win.windowTitle().startswith("http://127.0.0.1:9/radio") and not win.lyrics
+    win.load_file(hls)  # HLS media playlist: one stream, not a list of segments
+    assert win.playlist == [hls]
+    assert all(isinstance(p, Path) and p.suffix == ".wav" for p in no_online_lyrics)  # never for a stream
+    win.close()
+    QCoreApplication.processEvents()
+
+
+def test_remote_m3u_over_http(app, tmp_path):
+    import functools
+    import threading
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    write_wav(tmp_path / "a.wav")
+    write_wav(tmp_path / "b.wav")
+    (tmp_path / "list.m3u8").write_text("#EXTM3U\n#EXTINF:-1,Channel A\na.wav\nb.wav\n", encoding="utf-8")
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    handler.log_message = lambda *a: None
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}/"
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    try:
+        win.load_file(base + "missing.m3u")
+        assert wait_until(lambda: win.status.text().startswith("Cannot open")), win.status.text()
+        win.load_file(base + "gone.mp4")  # a stream that fails: the message is on the media area, not only the status
+        assert wait_until(lambda: "Cannot play" in win.art.text()), win.status.text()
+        assert win.art_page.isVisibleTo(win) and not win.video.isVisibleTo(win)
+        win.load_file(base + "list.m3u8")
+        assert wait_until(lambda: len(win.playlist) == 2), win.status.text()
+        assert win.playlist == [base + "a.wav", base + "b.wav"] and win.title == "Channel A"
+        assert wait_until(lambda: win.player.duration() > 900), win.status.text()  # played over HTTP
+    finally:
+        win.close()
+        server.shutdown()
+    QCoreApplication.processEvents()
+
+
+def test_epg_parse_pick_and_grid(app, tmp_path):
+    import gzip
+    from datetime import datetime, timedelta
+
+    now = datetime.now().astimezone().replace(second=0, microsecond=0)
+    fmt = lambda t: t.strftime("%Y%m%d%H%M%S %z")  # noqa: E731
+    xml = (
+        '<tv><programme channel="ert1.gr" start="{a}" stop="{b}"><title>News</title></programme>'
+        '<programme channel="ert1.gr" start="{b}" stop="{c}"><title>Film</title></programme>'
+        '<programme channel="other" start="{a}" stop="{b}"><title>X</title></programme>'
+        '<programme channel="ert1.gr" start="{old}" stop="{a}"><title>Old</title></programme></tv>'
+    ).format(a=fmt(now), b=fmt(now + timedelta(hours=1)), c=fmt(now + timedelta(hours=3)), old=fmt(now - timedelta(days=1)))
+    guide = parse_xmltv(gzip.compress(xml.encode()), {"ert1.gr"}, now, now + timedelta(hours=6))
+    assert [title for _, _, title in guide["ert1.gr"]] == ["News", "Film"] and "other" not in guide
+    assert parse_xmltv(b"<broken", {"x"}, now, now) == {}
+    urls = [f"https://e.example/epg_ripper_{c}1.xml.gz" for c in ("AL", "GR", "GRX", "US")]
+    assert pick_epg_urls(urls, {"GR"}) == [urls[1]]
+    assert pick_epg_urls(urls[:2], set()) == urls[:2]  # few files: take them all
+
+    lst = tmp_path / "tv.m3u"
+    lst.write_text(
+        '#EXTM3U x-tvg-url="https://e.example/a.xml"\n'
+        '#EXTINF:-1 tvg-id="ert1.gr" tvg-country="GR",ERT 1\nhttp://127.0.0.1:9/ert1\n'
+        '#EXTINF:-1,No guide\nhttp://127.0.0.1:9/x\n',
+        encoding="utf-8",
+    )
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(lst)
+    assert win.epg_urls == ["https://e.example/a.xml"]
+    win.net.get = lambda request: type("R", (), {"finished": type("S", (), {"connect": lambda *a: None})()})()
+    win.show_guide()
+    grid = win.guide
+    assert grid.rows == [0]  # only channels with a tvg-id
+    grid.programmes = guide
+    grid.render()
+    cells = [grid.table.item(0, c).text() for c in range(grid.table.columnCount()) if grid.table.item(0, c)]
+    assert cells == ["News", "Film"]
+    win._play(win.playlist[1])
+    grid.table.cellDoubleClicked.emit(0, 0)
+    assert win.current == "http://127.0.0.1:9/ert1"
+    assert grid.table.verticalHeaderItem(0).text() == "ERT 1" and grid.table.horizontalHeaderItem(0).text()
+    grid.close()
     win.close()
     QCoreApplication.processEvents()
 

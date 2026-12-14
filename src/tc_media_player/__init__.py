@@ -1,7 +1,7 @@
 """Total Commander Lister (WLX64) video/audio player built with Python 3.13 + PyQt6."""
 
 APP_NAME = "TCMediaPlayer"
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 # FFmpeg (Qt Multimedia backend) demuxes far more, but these are what TC should hand us.
 VIDEO_EXTENSIONS = (
@@ -13,9 +13,12 @@ AUDIO_EXTENSIONS = (
     "amr au caf mp2 mpc tta spx ra mid midi"
 ).split()
 MEDIA_EXTENSIONS = tuple(VIDEO_EXTENSIONS + AUDIO_EXTENSIONS)
+PLAYLIST_EXTENSIONS = ("m3u", "m3u8")  # kept out of MEDIA_EXTENSIONS so folder playlists skip them
 
 
 def build_tc_detect_string() -> str:
     """Total Commander ListGetDetectString expression for every supported extension."""
     # MULTIMEDIA: TC's Lister opens media files in multimedia mode and only tries plugins that declare it there.
-    return "MULTIMEDIA & (" + " | ".join(f'EXT="{ext.upper()}"' for ext in MEDIA_EXTENSIONS) + ")"
+    # Playlists are also ORed in outside it, so they match whichever Lister mode TC opens them in.
+    media = " | ".join(f'EXT="{ext.upper()}"' for ext in MEDIA_EXTENSIONS + PLAYLIST_EXTENSIONS)
+    return f"(MULTIMEDIA & ({media}))" + "".join(f' | EXT="{ext.upper()}"' for ext in PLAYLIST_EXTENSIONS)

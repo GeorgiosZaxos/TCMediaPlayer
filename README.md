@@ -12,6 +12,9 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 
 - Play/pause/stop, click-to-seek bar, time display
 - Folder playlist (every media file next to the opened one): next/previous, shuffle, loop off/one/all, auto-advance
+- `.m3u`/`.m3u8` playlists, local or from a URL (e.g. IPTV channel lists), with `#EXTINF` names and a filter box
+  that matches name or `group-title`; network streams (http, https, rtsp, HLS, ...) via **Ctrl+U**. Some IPTV
+  servers refuse FFmpeg's user agent or are offline: those entries show "Cannot play", press N for the next
 - Volume and mute; speed from 0.25× to 4×
 - Choose the audio track; embedded subtitle tracks, or `.srt`/`.ass`/`.ssa` files next to the video
 - Frame step, aspect modes (fit / crop / stretch), fullscreen
@@ -44,7 +47,8 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 | Y | Search lyrics |
 | L / H / Ctrl+L | Loop mode / shuffle / playlist panel |
 | I | Media info |
-| Ctrl+O | Open file |
+| Ctrl+O / Ctrl+U | Open file / open URL (stream or playlist) |
+| G | TV guide grid for the channels shown in the playlist panel (from the list's `x-tvg-url`) |
 | Esc | Leave fullscreen, or close the Lister |
 
 ## Architecture

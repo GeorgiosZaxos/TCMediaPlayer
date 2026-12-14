@@ -11,6 +11,7 @@ import random
 import re
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin
 
 import mutagen
 from mutagen.id3 import USLT
@@ -26,7 +27,9 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QSizePolicy,
@@ -40,7 +43,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from tc_media_player import APP_NAME, MEDIA_EXTENSIONS
+from tc_media_player import APP_NAME, MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS
+from tc_media_player.epg import GuideWindow, m3u_epg_urls
 from tc_media_player.win32_embed import embed_widget_into_hwnd, is_valid_hwnd, notify_parent_close, sync_embedded_geometry
 
 SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0)
@@ -56,6 +60,8 @@ LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 SUB_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d+)")
 SUB_EXTENSIONS = ("srt", "ass", "ssa")
 LRC_META = re.compile(r"^\[[a-zA-Z]+:.*\]$")  # [ar:Artist], [offset:..] header lines
+URL_RE = re.compile(r"^[a-z][a-z0-9+.-]+://", re.IGNORECASE)  # http, https, rtsp, udp...; never C:\
+EXTINF_ATTR = re.compile(r'\s([\w-]+)="([^"]*)"')
 
 
 def format_time(ms: int) -> str:
@@ -74,12 +80,37 @@ def folder_playlist(path: Path) -> list[Path]:
 
 
 def read_text(path: Path) -> str:
-    """Sidecar text files: UTF-8 if valid, else the common Windows legacy encoding."""
-    data = path.read_bytes()
+    return decode_text(path.read_bytes())
+
+
+def decode_text(data: bytes) -> str:
+    """Sidecar and playlist text: UTF-8 if valid, else the common Windows legacy encoding."""
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return data.decode("cp1252", errors="replace")
+
+
+def parse_m3u(text: str, base: Path | str) -> list[tuple[Path | str, str, dict[str, str]]]:
+    """(Extended) M3U entries as `(location, name, attributes)`, e.g. attributes `group-title`, `tvg-id`.
+
+    Relative entries resolve against `base` (a folder or URL); URLs stay `str`, local entries become `Path`."""
+    entries, name, attrs = [], "", {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            attrs = dict(EXTINF_ATTR.findall(line))
+            name = EXTINF_ATTR.sub("", line).partition(",")[2].strip()  # attributes first: values may hold commas
+        elif line and not line.startswith("#"):
+            if line.lower().startswith("file:"):
+                location = Path(QUrl(line).toLocalFile())
+            elif URL_RE.match(line):
+                location = line
+            else:
+                location = urljoin(base, line) if isinstance(base, str) else base / line
+            entries.append((location, name or (location.name if isinstance(location, Path) else location), attrs))
+            name, attrs = "", {}
+    return entries
 
 
 def _ms(h: str, m: str, s: str, frac: str) -> int:
@@ -197,8 +228,13 @@ class PlayerWindow(QWidget):
         super().__init__()
         self.parent_hwnd = parent_hwnd
         self.settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, APP_NAME, APP_NAME)
-        self.current: Path | None = None
-        self.playlist: list[Path] = []
+        self.current: Path | str | None = None  # str: a URL
+        self.title = ""
+        self._error = ""  # playback failure, shown on the media area until the next entry
+        self.playlist: list[Path | str] = []
+        self._list_reply: QNetworkReply | None = None
+        self.epg_urls: list[str] = []  # XMLTV guide files named by the open M3U list
+        self.guide: GuideWindow | None = None
         self.loop_mode = 0
         self.aspect_index = 0
         self._pending_resume = 0
@@ -239,11 +275,17 @@ class PlayerWindow(QWidget):
         box.addWidget(self.art_page)
 
         self.playlist_view = QListWidget()
-        self.playlist_view.itemActivated.connect(lambda item: self.load_file(self.playlist[self.playlist_view.row(item)]))
-        self.playlist_view.setVisible(bool(self.settings.value("playlist_visible", False, bool)))
+        self.playlist_view.itemActivated.connect(lambda item: self._play(self.playlist[self.playlist_view.row(item)]))
+        self.filter = QLineEdit(placeholderText="Filter by name or group", clearButtonEnabled=True)
+        self.filter.textChanged.connect(self._apply_filter)
+        self.playlist_panel = QWidget(visible=bool(self.settings.value("playlist_visible", False, bool)))
+        panel = QVBoxLayout(self.playlist_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        panel.addWidget(self.filter)
+        panel.addWidget(self.playlist_view)
         splitter = QSplitter()
         splitter.addWidget(media)
-        splitter.addWidget(self.playlist_view)
+        splitter.addWidget(self.playlist_panel)
         splitter.setStretchFactor(0, 1)
         splitter.setSizes([700, 250])
 
@@ -314,7 +356,7 @@ class PlayerWindow(QWidget):
         self.player.positionChanged.connect(self._on_position)
         self.player.playbackStateChanged.connect(self._on_state)
         self.player.mediaStatusChanged.connect(self._on_media_status)
-        self.player.errorOccurred.connect(lambda _e, msg: self.status.setText(f"Error: {msg}"))
+        self.player.errorOccurred.connect(lambda _e, msg: self._show_error(msg))
         self.player.hasVideoChanged.connect(self._update_view)
         self.player.metaDataChanged.connect(self._update_view)
         self.player.tracksChanged.connect(self._rebuild_track_menus)
@@ -342,20 +384,92 @@ class PlayerWindow(QWidget):
         return btn
 
     # ---------------------------------------------------------------- loading
-    def load_file(self, path: str | Path) -> None:
-        path = Path(path)
+    @property
+    def local(self) -> Path | None:
+        """The current entry if it is a local file; streams have no resume, lyrics, sidecars or tags."""
+        return self.current if isinstance(self.current, Path) else None
+
+    def load_file(self, target: str | Path) -> None:
+        """Open a media file, an .m3u/.m3u8 file or a URL (TC, CLI, drops, Open dialog, Ctrl+U)."""
+        target = str(target).strip()
+        self._list_reply = None  # a list still downloading must not replace what is opened now
+        if URL_RE.match(target):
+            if QUrl(target).path().lower().endswith(tuple(f".{e}" for e in PLAYLIST_EXTENSIONS)):
+                self.status.setText(f"Downloading {target}")
+                request = QNetworkRequest(QUrl(target))
+                request.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, APP_NAME)
+                reply = self._list_reply = self.net.get(request)
+                reply.finished.connect(lambda: self._on_list_reply(reply))
+            else:
+                self._set_playlist([(target, target, {})])
+            return
+        path = Path(target)
         if not path.is_file():
             self.status.setText(f"Not found: {path}")
+        elif path.suffix[1:].lower() in PLAYLIST_EXTENSIONS:
+            self._open_list(read_text(path), path)
+        elif path in self.playlist:
+            self._play(path)
+        else:
+            self._set_playlist([(p, p.name, {}) for p in folder_playlist(path)], path)
+
+    def _on_list_reply(self, reply: QNetworkReply) -> None:
+        reply.deleteLater()
+        if reply is not self._list_reply:
             return
+        self._list_reply = None
+        url = reply.url().toString()  # after redirects, so relative entries resolve correctly
+        if reply.error() != QNetworkReply.NetworkError.NoError:
+            self.status.setText(f"Cannot open {url}: {reply.errorString()}")
+            return
+        self._open_list(decode_text(bytes(reply.readAll())), url)
+
+    def _open_list(self, text: str, source: Path | str) -> None:
+        name = source.name if isinstance(source, Path) else source
+        if "#EXT-X-" in text:  # an HLS stream, not a list of entries
+            self._set_playlist([(source, name, {})])
+            return
+        entries = parse_m3u(text, source.parent if isinstance(source, Path) else source)
+        if entries:
+            self.epg_urls = m3u_epg_urls(text)
+            self._set_playlist(entries)
+        else:
+            self.status.setText(f"No entries in {name}")
+
+    def _set_playlist(self, entries: list[tuple[Path | str, str, dict[str, str]]], start: Path | str | None = None) -> None:
+        self.playlist = [location for location, _, _ in entries]
+        self.playlist_view.clear()
+        for _, name, attrs in entries:
+            item = QListWidgetItem(name)
+            item.setToolTip(attrs.get("group-title", ""))
+            item.setData(Qt.ItemDataRole.UserRole, attrs)
+            self.playlist_view.addItem(item)
+        self._apply_filter(self.filter.text())
+        self._play(self.playlist[0] if start is None else start)
+
+    def _apply_filter(self, text: str) -> None:
+        text = text.casefold()
+        for i in range(self.playlist_view.count()):
+            item = self.playlist_view.item(i)
+            item.setHidden(text not in f"{item.text()}\n{item.toolTip()}".casefold())
+
+    def _play(self, target: Path | str) -> None:
+        """Play an entry of the current playlist."""
         self._save_position()
-        self.current = path
-        if path not in self.playlist:
-            self.playlist = folder_playlist(path)
-            self.playlist_view.clear()
-            self.playlist_view.addItems([p.name for p in self.playlist])
-        self.playlist_view.setCurrentRow(self.playlist.index(path))
-        self.setWindowTitle(f"{path.name} - {APP_NAME}")
-        self.status.setText(path.name)
+        self.current = target
+        row = self.playlist.index(target)
+        self.playlist_view.setCurrentRow(row)
+        self.title = self.playlist_view.item(row).text()
+        self.setWindowTitle(f"{self.title} - {APP_NAME}")
+        self.status.setText(self.title)
+        self._pending_resume, self.subs, self._sub_text, self._error = 0, [], None, ""
+        self.video.videoSink().setSubtitleText("")
+        if isinstance(target, str):
+            self._show_lyrics([])
+            self.player.setSource(QUrl(target))
+            self.player.play()
+            return
+        path = target
         self._pending_resume = int(self.settings.value(self._resume_key(path), 0))
         local = next((p for p in (path.with_suffix(".lrc"), path.with_suffix(".txt")) if p.is_file()), None)
         # Own .lrc/.txt first (it may be a deliberate pick), then the song's tags; online search comes later.
@@ -366,21 +480,32 @@ class PlayerWindow(QWidget):
             (p for ext in SUB_EXTENSIONS for p in path.parent.glob(f"{glob.escape(path.stem)}*.{ext}")),
             key=lambda p: (p.stem != path.stem, p.name.lower()),
         )
-        self.subs, self._sub_text = (parse_subtitles(read_text(subs[0])) if subs else []), None
-        self.video.videoSink().setSubtitleText("")
+        self.subs = parse_subtitles(read_text(subs[0])) if subs else []
         if subs:
-            self.status.setText(f"{path.name} | subtitles: {subs[0].name} (V toggles)")
+            self.status.setText(f"{self.title} | subtitles: {subs[0].name} (V toggles)")
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.play()
 
     def open_dialog(self) -> None:
-        exts = " ".join(f"*.{e}" for e in MEDIA_EXTENSIONS)
-        start = str(self.current.parent) if self.current else ""
+        exts = " ".join(f"*.{e}" for e in MEDIA_EXTENSIONS + PLAYLIST_EXTENSIONS)
+        start = str(self.local.parent) if self.local else ""
         name, _ = QFileDialog.getOpenFileName(self, "Open media", start, f"Media ({exts});;All files (*)")
         if name:
             self.load_file(name)
 
-    def _step(self, delta: int) -> Path | None:
+    def show_guide(self) -> None:
+        if not self.epg_urls:
+            self.status.setText("This playlist names no TV guide (x-tvg-url)")
+            return
+        self.guide = self.guide or GuideWindow(self)
+        self.guide.open()
+
+    def open_url(self) -> None:
+        url, ok = QInputDialog.getText(self, "Open URL", "Stream or playlist URL (http, https, rtsp, ...):")
+        if ok and url.strip():
+            self.load_file(url)
+
+    def _step(self, delta: int) -> Path | str | None:
         if not self.playlist or self.current is None:
             return None
         if self.shuffle_btn.isChecked() and len(self.playlist) > 1:
@@ -392,13 +517,13 @@ class PlayerWindow(QWidget):
 
     def play_next(self) -> None:
         if target := self._step(1):
-            self.load_file(target)
+            self._play(target)
 
     def play_previous(self) -> None:
         if self.player.position() > 3000:  # like most players: first press restarts the track
             self.player.setPosition(0)
         elif target := self._step(-1):
-            self.load_file(target)
+            self._play(target)
 
     # --------------------------------------------------------------- controls
     def toggle_play(self) -> None:
@@ -433,7 +558,7 @@ class PlayerWindow(QWidget):
         self.status.setText(f"Aspect: {ASPECT_MODES[self.aspect_index].name}")
 
     def toggle_playlist(self) -> None:
-        self.playlist_view.setVisible(not self.playlist_view.isVisible())
+        self.playlist_panel.setVisible(not self.playlist_panel.isVisible())
 
     def toggle_fullscreen(self) -> None:
         if self.video.isFullScreen():
@@ -482,15 +607,15 @@ class PlayerWindow(QWidget):
         self.lyrics_view.show()
 
     def search_lyrics(self) -> None:
-        if self.current is None:
+        if self.local is None:
             return
         if self.player.hasVideo():
             self.status.setText("Lyrics are shown for audio files")
             return
-        artist, title = self._song_names(self.current)
+        artist, title = self._song_names(self.local)
         text, ok = QInputDialog.getText(self, "Search lyrics", "Artist - Title:", text=f"{artist} - {title}" if artist else title)
         if ok and text.strip():
-            self._fetch_lyrics(self.current, text.strip())
+            self._fetch_lyrics(self.local, text.strip())
 
     def _fetch_lyrics(self, path: Path, free_text: str = "") -> None:
         query = QUrlQuery()
@@ -545,7 +670,8 @@ class PlayerWindow(QWidget):
             return
         folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation))
         stamp = format_time(self.player.position()).replace(":", "-")
-        target = folder / f"{self.current.stem}_{stamp}_{datetime.now():%H%M%S}.png"
+        name = self.local.stem if self.local else re.sub(r'[\\/:*?"<>|]+', "_", self.title)[:80]
+        target = folder / f"{name}_{stamp}_{datetime.now():%H%M%S}.png"
         ok = image.save(str(target))
         self.status.setText(f"Saved {target}" if ok else f"Could not save {target}")
 
@@ -623,38 +749,52 @@ class PlayerWindow(QWidget):
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
-            if self.current is not None:
-                self.settings.remove(self._resume_key(self.current))
+            if self.local is not None:
+                self.settings.remove(self._resume_key(self.local))
             if self.loop_mode == 1:
                 self.player.setPosition(0)
                 self.player.play()
             else:
                 self.play_next()
         elif status == QMediaPlayer.MediaStatus.LoadedMedia:
-            if self.current is not None and not self.lyrics and not self.player.hasVideo():
-                self._fetch_lyrics(self.current)
+            if self.local is not None and not self.lyrics and not self.player.hasVideo():
+                self._fetch_lyrics(self.local)
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
-            self.status.setText(f"Cannot play: {self.player.errorString() or self.current}")
+            self._show_error(self.player.errorString() or str(self.current))
+
+    def _show_error(self, message: str) -> None:
+        """Failure on the media area too: in TC or fullscreen the status line is easy to miss."""
+        self._error = f"Cannot play: {message}"
+        self.status.setText(self._error)
+        self._update_view()
 
     def _update_view(self) -> None:
-        self.video.setVisible(self.player.hasVideo())
-        self.art_page.setVisible(not self.player.hasVideo())
-        if self.player.hasVideo():
+        video = self.player.hasVideo() and not self._error  # a stream can fail after its first frames
+        self.video.setVisible(video)
+        self.art_page.setVisible(not video)
+        if video:
             return
         meta = self.player.metaData()
         cover = meta.value(QMediaMetaData.Key.CoverArtImage) or meta.value(QMediaMetaData.Key.ThumbnailImage)
-        if isinstance(cover, QImage) and not cover.isNull():
+        if self._error:
+            hint = "Press N for the next entry." if len(self.playlist) > 1 else ""
+            self.art.setText(
+                f"<h2>{html.escape(self.title)}</h2><p style='color:#f66'>{html.escape(self._error)}</p><p>{hint}</p>"
+            )
+        elif isinstance(cover, QImage) and not cover.isNull():
             pix = QPixmap.fromImage(cover)
             self.art.setPixmap(pix.scaled(self.art.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         else:
-            title = meta.stringValue(QMediaMetaData.Key.Title) or (self.current.stem if self.current else "")
+            title = meta.stringValue(QMediaMetaData.Key.Title) or (self.local.stem if self.local else self.title)
             artist = meta.stringValue(QMediaMetaData.Key.ContributingArtist) or meta.stringValue(QMediaMetaData.Key.AlbumArtist)
             album = meta.stringValue(QMediaMetaData.Key.AlbumTitle)
             self.art.setText(f"<h2>{title}</h2><p>{artist}</p><p><i>{album}</i></p>")
 
     # --------------------------------------------------------------- keyboard
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.KeyPress and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None:
+        # The playlist filter and the guide window need their own keys.
+        typing = isinstance(QApplication.focusWidget(), QLineEdit) or bool(self.guide and self.guide.isActiveWindow())
+        if event.type() == QEvent.Type.KeyPress and not typing and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None:
             return self.handle_key(event)
         if event.type() == QEvent.Type.Resize and obj is self.art and not self.art.pixmap().isNull():
             self._update_view()  # rescale the cover to the new size
@@ -704,6 +844,8 @@ class PlayerWindow(QWidget):
             k.Key_I: self.show_info,
             k.Key_Y: self.search_lyrics,
             k.Key_O: self.open_dialog if ctrl else None,
+            k.Key_U: self.open_url if ctrl else None,
+            k.Key_G: self.show_guide,
             k.Key_Home: lambda: self.player.setPosition(0),
             k.Key_End: lambda: self.player.setPosition(max(0, self.player.duration() - 1000)),
             k.Key_Escape: self.escape,
@@ -749,10 +891,10 @@ class PlayerWindow(QWidget):
         return "resume/" + hashlib.sha1(str(path).lower().encode()).hexdigest()
 
     def _save_position(self) -> None:
-        if self.current is None:
+        if self.local is None:
             return
         pos, dur = self.player.position(), self.player.duration()
-        key = self._resume_key(self.current)
+        key = self._resume_key(self.local)
         if RESUME_MIN_MS < pos < dur - RESUME_MIN_MS:
             self.settings.setValue(key, pos)
         else:
@@ -761,10 +903,12 @@ class PlayerWindow(QWidget):
     def _save_state(self) -> None:
         self._save_position()
         self.settings.setValue("volume", self.volume.value())
-        self.settings.setValue("playlist_visible", self.playlist_view.isVisible())
+        self.settings.setValue("playlist_visible", self.playlist_panel.isVisible())
         self.settings.sync()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._save_state()
         self.player.stop()
+        if self.guide:
+            self.guide.close()
         super().closeEvent(event)
