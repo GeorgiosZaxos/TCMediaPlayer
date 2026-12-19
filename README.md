@@ -45,6 +45,7 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 | [ / ] / Backspace | Slower / faster / normal speed |
 | N, PgDn / P, PgUp | Next / previous file |
 | S / Ctrl+S | Stop / save frame |
+| Delete | Delete the file and its subtitles/lyrics (asks first) |
 | M | Mute |
 | F, Enter, double-click | Fullscreen |
 | A / Ctrl+A | Cycle aspect / audio track menu |

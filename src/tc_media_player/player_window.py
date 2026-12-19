@@ -23,6 +23,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QComboBox,
     QFileDialog,
@@ -36,9 +37,11 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QSlider,
+    QPlainTextEdit,
     QSplitter,
     QStyle,
     QTextBrowser,
+    QTextEdit,
     QToolBar,
     QToolButton,
     QVBoxLayout,
@@ -66,6 +69,9 @@ SUB_EXTENSIONS = ("srt", "ass", "ssa")
 LRC_META = re.compile(r"^\[[a-zA-Z]+:.*\]$")  # [ar:Artist], [offset:..] header lines
 URL_RE = re.compile(r"^[a-z][a-z0-9+.-]+://", re.IGNORECASE)  # http, https, rtsp, udp...; never C:\
 EXTINF_ATTR = re.compile(r'\s([\w-]+)="([^"]*)"')
+# Files that belong to a video/song and go with it on delete ("Movie.en.srt", "Song.lrc", ...).
+SIDECAR_SUFFIXES = {".srt", ".vtt", ".ass", ".ssa", ".ttml", ".nfo", ".jpg", ".png", ".webp", ".json", ".m3u", ".lrc", ".txt"}
+TEXT_INPUTS = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)
 
 
 def format_time(ms: int) -> str:
@@ -378,6 +384,7 @@ class PlayerWindow(QWidget):
             self._button(None, "Search lyrics (Y)", self.search_lyrics, "Lyrics"),
             self._button(None, "Save frame as PNG (Ctrl+S)", self.snapshot, "Snapshot"),
             self._button(None, "Media info (I)", self.show_info, "Info"),
+            self._button(sp.SP_TrashIcon, "Delete file and its subtitles/lyrics (Delete)", self.delete_current),
             self._button(None, "Playlist (Ctrl+L)", self.toggle_playlist, "Playlist"),
             self._button(None, "Fullscreen (F / Enter / double-click)", self.toggle_fullscreen, "Full"),
             self._button(sp.SP_DialogOpenButton, "Open file (Ctrl+O)", self.open_dialog),
@@ -530,6 +537,37 @@ class PlayerWindow(QWidget):
             self.status.setText(f"{self.title} | subtitles: {subs[0].name} (V toggles)")
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.play()
+
+    def delete_current(self) -> None:
+        """Delete the playing file and its sidecars (subtitles, lyrics, cover...) after a confirmation."""
+        path = self.local
+        if path is None:
+            return
+        answer = QMessageBox.question(
+            self, "Confirm Delete",
+            f"Are you sure you want to permanently delete:\n{path.name}\nand all associated subtitles/metadata?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        row = self.playlist.index(path)
+        self.player.stop()
+        self.player.setSource(QUrl())  # release the file handle before deleting
+        QApplication.processEvents()
+        deleted, failed = 0, []
+        sidecars = [p for p in path.parent.glob(f"{glob.escape(path.stem)}.*") if p != path and p.suffix.lower() in SIDECAR_SUFFIXES]
+        for f in [path, *sidecars]:
+            try:
+                f.unlink()
+                deleted += 1
+            except OSError:
+                failed.append(f.name)
+        self.settings.remove(self._resume_key(path))
+        self.current = None
+        self.playlist.pop(row)
+        self.playlist_view.takeItem(row)
+        self.status.setText(f"Deleted {deleted} file(s)" + (f"; could not delete {', '.join(failed)}" if failed else ""))
+        if self.playlist:
+            self._play(self.playlist[min(row, len(self.playlist) - 1)])
 
     def open_dialog(self) -> None:
         exts = " ".join(f"*.{e}" for e in MEDIA_EXTENSIONS + PLAYLIST_EXTENSIONS)
@@ -960,8 +998,9 @@ class PlayerWindow(QWidget):
     # --------------------------------------------------------------- keyboard
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         # The playlist filter and the guide window need their own keys.
-        typing = isinstance(QApplication.focusWidget(), QLineEdit) or bool(self.guide and self.guide.isActiveWindow())
-        if event.type() == QEvent.Type.KeyPress and not typing and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None:
+        # Hidden (another tab of a host app) or typing in any text/number box: the keys are not ours.
+        typing = isinstance(QApplication.focusWidget(), TEXT_INPUTS) or bool(self.guide and self.guide.isActiveWindow())
+        if event.type() == QEvent.Type.KeyPress and self.isVisible() and not typing and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None:
             return self.handle_key(event)
         if event.type() == QEvent.Type.Resize and obj is self.art and not self.art.pixmap().isNull():
             self._update_view()  # rescale the cover to the new size
@@ -1016,6 +1055,7 @@ class PlayerWindow(QWidget):
             k.Key_Home: lambda: self.player.setPosition(0),
             k.Key_End: lambda: self.player.setPosition(max(0, self.player.duration() - 1000)),
             k.Key_Escape: self.escape,
+            k.Key_Delete: self.delete_current,
         }
         if k.Key_0 <= key <= k.Key_9 and not ctrl:  # 0-9 jump to 0%..90%
             self.player.setPosition(self.player.duration() * (key - k.Key_0) // 10)
