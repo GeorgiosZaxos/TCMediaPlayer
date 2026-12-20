@@ -29,7 +29,8 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
   online search on [LRCLIB](https://lrclib.net) (sends artist/title); Greek titles LRCLIB lacks come from
   [stixoi.info](https://stixoi.info) (plain text; automatic only on an exact title match, Y lets you pick).
   Found lyrics are saved as `.lrc` and
-  into the song's tags, never over existing ones
+  into the song's tags, never over existing ones, except that timed lyrics replace plain ones (a plain `.lrc`
+  is kept as `.lrc.bak`). For songs with plain lyrics a matching timed version is looked up on LRCLIB
 - Resumes long files where you stopped; remembers volume
 - Drag and drop, Open dialog, standalone use outside TC
 
@@ -53,6 +54,7 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 | V / Ctrl+V | Cycle subtitles (toggles an external subtitle file) / download subtitles |
 | Z / X | Show external subtitles 0.25 s earlier / later (resets with each file) |
 | Y | Search lyrics |
+| T | Sync plain lyrics: restarts the song, then press T as each line starts (← to redo, Esc cancels) |
 | L / H / Ctrl+L | Loop mode / shuffle / playlist panel |
 | I | Media info |
 | Ctrl+O / Ctrl+U | Open file / open URL (stream or playlist) |

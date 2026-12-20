@@ -28,6 +28,7 @@ from tc_media_player.player_window import (  # noqa: E402
     parse_m3u,
     parse_subtitles,
     pick_lyrics,
+    pick_timed_lyrics,
     save_tag_lyrics,
     tag_lyrics,
     title_key,
@@ -542,6 +543,87 @@ def test_save_tag_lyrics(tmp_path):
     with pytest.raises(Exception):
         save_tag_lyrics(junk, "x")
     assert junk.read_bytes() == b"not audio"
+
+
+GREEK_PLAIN = "Αν μ΄ αγαπάς\n\nθα 'ρθω κοντά σου\nξανά"
+GREEK_TIMED = "[00:01.00]ΑΝ Μ' ΑΓΑΠΑΣ\n[00:02.00]θα 'ρθω κοντά σου\n[00:03.00]ξανά"
+
+
+def test_pick_timed_lyrics_never_takes_another_song():
+    hit = {"duration": 100, "syncedLyrics": GREEK_TIMED}
+    assert pick_timed_lyrics([None, {"duration": 100}, hit], 101.5, GREEK_PLAIN) == GREEK_TIMED
+    assert pick_timed_lyrics([hit], 110, GREEK_PLAIN) == ""  # another recording
+    assert pick_timed_lyrics([hit], 100, "εντελώς άλλο τραγούδι") == ""
+    assert pick_timed_lyrics([{"duration": 100, "syncedLyrics": "no times"}], 100, "no times") == ""
+    assert pick_timed_lyrics({"error": 1}, 100, "x") == ""
+
+
+def test_timed_lookup_replaces_plain_lyrics(app, tmp_path, no_online_lyrics):
+    import json
+    from types import SimpleNamespace
+
+    from PyQt6.QtNetwork import QNetworkReply
+
+    song, lrc = write_wav(tmp_path / "a.wav", seconds=10), tmp_path / "a.lrc"
+    save_tag_lyrics(song, GREEK_PLAIN)
+    lrc.write_text(GREEK_PLAIN, encoding="utf-8")
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(song)
+    assert wait_until(lambda: no_online_lyrics == [song])  # plain lyrics: look for timed ones
+
+    def reply(text):
+        data = json.dumps([{"duration": 10, "syncedLyrics": text}]).encode()
+        win._on_lyrics_reply(SimpleNamespace(readAll=lambda: data, error=lambda: QNetworkReply.NetworkError.NoError), song)
+
+    reply("[00:01.00]another song")
+    assert win.lyrics[0][0] == -1 and lrc.read_text(encoding="utf-8") == GREEK_PLAIN
+    reply(GREEK_TIMED)
+    assert win.lyrics[0] == (1000, "ΑΝ Μ' ΑΓΑΠΑΣ")
+    assert lrc.read_text(encoding="utf-8") == tag_lyrics(song) == GREEK_TIMED
+    assert (tmp_path / "a.lrc.bak").read_text(encoding="utf-8") == GREEK_PLAIN
+    win._use_lyrics(song, "[00:09.00]other")  # timed ones are never replaced
+    assert lrc.read_text(encoding="utf-8") == tag_lyrics(song) == GREEK_TIMED
+    win.close()
+
+
+def test_tap_to_sync(app, tmp_path):
+    from PyQt6.QtCore import Qt
+
+    song = write_wav(tmp_path / "a.wav", seconds=3)
+    write_wav(tmp_path / "b.wav", seconds=3)
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.show()
+    win.load_file(song)
+    assert wait_until(lambda: win.player.duration() > 2000)
+    tap = lambda: QTest.keyClick(win, Qt.Key.Key_T)  # noqa: E731
+    tap()
+    assert win._taps is None  # nothing to sync
+    win._show_lyrics(parse_lyrics(GREEK_PLAIN))
+    tap()
+    assert win._taps == [] and len(win.lyrics) == 3  # blank lines need no tap
+    QTest.keyClick(win, Qt.Key.Key_Escape)
+    assert win._taps is None and win.isVisible() and win.lyrics[0][0] == -1
+    tap()
+    for count, pos in ((1, 500), (2, 1200)):
+        assert wait_until(lambda: win.player.position() >= pos)
+        tap()
+        assert len(win._taps) == count
+    assert wait_until(lambda: "lines left" in win.status.text())  # the end keeps the taps and this song
+    assert win.current == song and len(win._taps) == 2
+    win.player.setPosition(800)  # redo from the second line
+    assert wait_until(lambda: len(win._taps) == 1)
+    win.player.play()
+    for pos in (1000, 1500):
+        assert wait_until(lambda: win.player.position() >= pos)
+        tap()
+    assert win._taps is None and win.status.text() == "Lyrics synced and saved"
+    saved = parse_lyrics((tmp_path / "a.lrc").read_text(encoding="utf-8"))
+    assert [text for _, text in saved] == ["Αν μ΄ αγαπάς", "θα 'ρθω κοντά σου", "ξανά"]
+    assert all(want <= ms < want + 300 for (ms, _), want in zip(saved, (500, 1000, 1500)))
+    assert win.lyrics == saved == parse_lyrics(tag_lyrics(song))
+    win.close()
 
 
 def test_quits_when_tc_host_window_is_gone(app, monkeypatch):

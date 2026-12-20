@@ -182,8 +182,11 @@ def tag_lyrics(path: Path) -> str:
 
 
 def save_tag_lyrics(path: Path, text: str) -> bool:
-    """Store lyrics in the file's own tags unless it already has some. Raises on unsupported/unwritable files."""
-    if tag_lyrics(path):
+    """Store lyrics in the file's own tags; only timed lyrics replace existing ones, and only untimed ones.
+
+    Raises on unsupported/unwritable files."""
+    old = tag_lyrics(path)
+    if old and (LRC_TAG.search(old) or not LRC_TAG.search(text)):
         return False
     audio = mutagen.File(path)
     if audio is None:
@@ -193,7 +196,11 @@ def save_tag_lyrics(path: Path, text: str) -> bool:
         audio.add_tags()
     tags = audio.tags
     if hasattr(tags, "getall"):  # ID3: LRC text in USLT keeps the timing for players (and us) that read it
-        tags.add(USLT(encoding=3, lang="eng", desc="", text=text))
+        frame = next((f for f in tags.getall("USLT") if f.text.strip()), None)
+        if frame:  # the one tag_lyrics reads; other languages stay
+            frame.encoding, frame.text = 3, text
+        else:
+            tags.add(USLT(encoding=3, lang="eng", desc="", text=text))
         # Keep an existing v2.4 tag; otherwise v2.3, the version Windows Explorer reads.
         audio.save(v2_version=4 if had_tags and tags.version >= (2, 4, 0) else 3)
         return True
@@ -226,6 +233,23 @@ def pick_lyrics(results: object, duration_s: float) -> str:
         for hit in hits:
             if isinstance(hit.get(key), str) and hit[key].strip():
                 return hit[key]
+    return ""
+
+
+def pick_timed_lyrics(results: object, duration_s: float, plain: str) -> str:
+    """Timed LRCLIB version (untrusted JSON) of the `plain` lyrics: same length and mostly the same words, else ""."""
+    def words(text: str) -> set[str]:
+        return {title_key(w) for w in text.split()} - {""}
+
+    have = words(plain)
+    for hit in results if isinstance(results, list) else []:
+        if not isinstance(hit, dict) or not isinstance(hit.get("duration"), (int, float)) or abs(hit["duration"] - duration_s) > 3:
+            continue
+        text = hit.get("syncedLyrics")
+        if isinstance(text, str) and LRC_TAG.search(text):
+            found = words(LRC_TAG.sub(" ", text))
+            if have and len(have & found) >= 0.6 * max(len(have), len(found)):
+                return text
     return ""
 
 
@@ -294,6 +318,7 @@ class PlayerWindow(QWidget):
         self.sub_delay = 0  # ms, positive shows subtitles later; per file
         self._sub_text: str | None = None
         self._lyric_index: int | None = None
+        self._taps: list[int] | None = None  # tap-to-sync in progress: start (ms) of each line so far
         self.net = QNetworkAccessManager(self)
 
         self.setWindowTitle(APP_NAME)
@@ -384,6 +409,7 @@ class PlayerWindow(QWidget):
             self.sub_btn,
             self._button(None, "Download subtitles (Ctrl+V)", self.search_subtitles, "Get subs"),
             self._button(None, "Search lyrics (Y)", self.search_lyrics, "Lyrics"),
+            self._button(None, "Sync plain lyrics: press as each line starts (T)", self.sync_lyrics, "Sync"),
             self._button(None, "Save frame as PNG (Ctrl+S)", self.snapshot, "Snapshot"),
             self._button(None, "Media info (I)", self.show_info, "Info"),
             self._button(sp.SP_TrashIcon, "Delete file and its subtitles/lyrics (Delete)", self.delete_current),
@@ -678,7 +704,7 @@ class PlayerWindow(QWidget):
 
     # ----------------------------------------------------------------- lyrics
     def _show_lyrics(self, lines: list[tuple[int, str]]) -> None:
-        self.lyrics, self._lyric_index = lines, None
+        self.lyrics, self._lyric_index, self._taps = lines, None, None
         self.lyrics_view.setVisible(bool(lines))
         if lines and lines[0][0] < 0:
             self.lyrics_view.setHtml("<div align=center>" + "<br>".join(html.escape(t) for _, t in lines) + "</div>")
@@ -686,9 +712,14 @@ class PlayerWindow(QWidget):
             self._render_lyrics(self.player.position())
 
     def _render_lyrics(self, pos: int) -> None:
-        if not self.lyrics or self.lyrics[0][0] < 0:
+        if self._taps is not None:
+            while self._taps and self._taps[-1] > pos:  # went back to redo some lines
+                self._taps.pop()
+            i = len(self._taps) - 1
+        elif not self.lyrics or self.lyrics[0][0] < 0:
             return
-        i = bisect.bisect_right(self.lyrics, pos, key=lambda line: line[0]) - 1
+        else:
+            i = bisect.bisect_right(self.lyrics, pos, key=lambda line: line[0]) - 1
         if i == self._lyric_index:
             return
         self._lyric_index = i
@@ -697,6 +728,31 @@ class PlayerWindow(QWidget):
             text = html.escape(self.lyrics[j][1]) or "&nbsp;"
             rows.append(f"<p style='font-size:18pt; color:#fff'><b>{text}</b></p>" if j == i else f"<p style='color:#888'>{text}</p>")
         self.lyrics_view.setHtml("<div align=center>" + "".join(rows) + "</div>")
+
+    def sync_lyrics(self) -> None:
+        """First call restarts the song; each further call marks the start of the next line; the last one saves."""
+        if self._taps is None:
+            lines = [(-1, text.strip()) for ms, text in self.lyrics if ms < 0 and text.strip()]
+            if self.local is None or self.player.hasVideo() or not lines:
+                self.status.setText("Sync needs an audio file with plain lyrics (Y searches for them)")
+                return
+            self._show_lyrics(lines)
+            self._taps = []
+            self.player.setPosition(0)
+            self.player.play()
+            self._render_lyrics(0)
+            self.status.setText("Press T as each line starts (Left: go back and redo, Esc: cancel)")
+            return
+        pos = self.player.position()
+        if self._taps and pos <= self._taps[-1]:
+            return
+        self._taps.append(pos)
+        self._render_lyrics(pos)
+        if len(self._taps) == len(self.lyrics):
+            self.status.setText("Lyrics synced and saved")
+            self._use_lyrics(self.local, "\n".join(
+                f"[{ms // 60000:02d}:{ms % 60000 / 1000:06.3f}]{text}" for ms, (_, text) in zip(self._taps, self.lyrics)
+            ))
 
     def _song_names(self, path: Path) -> tuple[str, str]:
         meta = self.player.metaData()
@@ -730,24 +786,31 @@ class PlayerWindow(QWidget):
             query.addQueryItem("track_name", title)
             if artist:
                 query.addQueryItem("artist_name", artist)
-        self._lyrics_message("Searching lyrics…")
+        if free_text or not self.lyrics:  # else plain lyrics stay on screen while a timed version is looked up
+            self._lyrics_message("Searching lyrics…")
         url = QUrl(LYRICS_API)
         url.setQuery(query)
         self._get(url, lambda reply: self._on_lyrics_reply(reply, path, free_text))
 
     def _on_lyrics_reply(self, reply: QNetworkReply, path: Path, free_text: str = "") -> None:
         manual = bool(free_text)
-        if path != self.current or (self.lyrics and not manual):
+        if path != self.current:
+            return
+        try:
+            results = json.loads(bytes(reply.readAll()))
+        except ValueError:
+            results = None
+        if self.lyrics and not manual:
+            if self.lyrics[0][0] < 0 and self._taps is None:
+                plain = "\n".join(line for _, line in self.lyrics)
+                if text := pick_timed_lyrics(results, self.player.duration() / 1000, plain):
+                    self._use_lyrics(path, text)
             return
         greek = (free_text or self._song_names(path)[1]).replace(" - ", " ")
         greek = greek if GREEK.search(greek) else ""
         if reply.error() != QNetworkReply.NetworkError.NoError and not greek:
             self._lyrics_message(f"Lyrics search failed: {reply.errorString()}")
             return
-        try:
-            results = json.loads(bytes(reply.readAll()))
-        except ValueError:
-            results = None
         text = pick_lyrics(results, self.player.duration() / 1000)
         if text:
             self._use_lyrics(path, text)
@@ -801,8 +864,11 @@ class PlayerWindow(QWidget):
     def _use_lyrics(self, path: Path, text: str) -> None:
         self._show_lyrics(parse_lyrics(text))
         problems = []
+        lrc = path.with_suffix(".lrc")
         try:  # cache next to the song; "x" never overwrites a user's file
-            with path.with_suffix(".lrc").open("x", encoding="utf-8") as fh:
+            if LRC_TAG.search(text) and lrc.is_file() and not LRC_TAG.search(read_text(lrc)):
+                lrc.rename(unused_path(path.with_suffix(".lrc.bak")))
+            with lrc.open("x", encoding="utf-8") as fh:
                 fh.write(text)
         except OSError as exc:
             problems.append(f".lrc not saved ({exc})")
@@ -984,7 +1050,9 @@ class PlayerWindow(QWidget):
         self.play_btn.setIcon(self.style().standardIcon(sp.SP_MediaPause if playing else sp.SP_MediaPlay))
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
-        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+        if status == QMediaPlayer.MediaStatus.EndOfMedia and self._taps is not None:
+            self.status.setText(f"Song ended with {len(self.lyrics) - len(self._taps)} lines left (Left: go back, Esc: cancel)")
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             if self.local is not None:
                 self.settings.remove(self._resume_key(self.local))
             if self.loop_mode == 1:
@@ -993,7 +1061,8 @@ class PlayerWindow(QWidget):
             else:
                 self.play_next()
         elif status == QMediaPlayer.MediaStatus.LoadedMedia:
-            if self.local is not None and not self.lyrics and not self.player.hasVideo():
+            untimed = not self.lyrics or self.lyrics[0][0] < 0
+            if self.local is not None and untimed and self._taps is None and not self.player.hasVideo():
                 self._fetch_lyrics(self.local)
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
             self._show_error(self.player.errorString() or str(self.current))
@@ -1088,6 +1157,7 @@ class PlayerWindow(QWidget):
             k.Key_X: lambda: self.change_sub_delay(250),
             k.Key_I: self.show_info,
             k.Key_Y: self.search_lyrics,
+            k.Key_T: lambda: event.isAutoRepeat() or self.sync_lyrics(),  # a held key is one tap
             k.Key_O: self.open_dialog if ctrl else None,
             k.Key_U: self.open_url if ctrl else None,
             k.Key_G: self.show_guide,
@@ -1106,7 +1176,10 @@ class PlayerWindow(QWidget):
         return True
 
     def escape(self) -> None:
-        if self.video.isFullScreen() or self.art_page.isFullScreen():
+        if self._taps is not None:
+            self._show_lyrics(self.lyrics)
+            self.status.setText("Sync cancelled")
+        elif self.video.isFullScreen() or self.art_page.isFullScreen():
             self.toggle_fullscreen()
         elif self.parent_hwnd:
             notify_parent_close(self.parent_hwnd)
