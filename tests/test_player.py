@@ -10,6 +10,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
+from PyQt6 import sip  # noqa: E402
 from PyQt6.QtCore import QCoreApplication, QSettings  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
@@ -45,6 +46,16 @@ def no_online_lyrics(monkeypatch):
     fetched = []
     monkeypatch.setattr(PlayerWindow, "_fetch_lyrics", lambda self, path, free_text="": fetched.append(free_text or path))
     return fetched
+
+
+@pytest.fixture(autouse=True)
+def destroy_windows():
+    """Each window filters all app events; about 15 left alive crash PyQt6 natively."""
+    yield
+    if QApplication.instance():
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, PlayerWindow):
+                sip.delete(widget)
 
 
 def write_wav(path: Path, seconds: float = 1.0, rate: int = 8000) -> Path:
@@ -549,4 +560,126 @@ def test_quits_when_tc_host_window_is_gone(app, monkeypatch):
     win._check_host()
     assert quits == [1]
     win.parent_hwnd = 0
+    win.close()
+
+
+def test_delete_removes_file_sidecars_and_plays_next(app, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    first = write_wav(tmp_path / "01.wav")
+    second = write_wav(tmp_path / "02.wav")
+    for name in ("01.en.srt", "01.lrc", "01 notes.txt", "01.mkv"):  # last two are not sidecars of 01.wav
+        (tmp_path / name).write_text("x")
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(first)
+    assert wait_until(lambda: win.player.duration() > 900), win.status.text()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    win.delete_current()
+    assert first.exists()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    win.delete_current()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["01 notes.txt", "01.mkv", "02.wav"]
+    assert win.playlist == [tmp_path / "01.mkv", second]
+    assert win.current in win.playlist  # moved on (the fake 01.mkv is unplayable, so it may skip to 02)
+    win.close()
+    QCoreApplication.processEvents()
+
+
+def test_open_dialog_starts_in_last_played_dir(app, tmp_path, monkeypatch):
+    from tc_media_player import player_window
+
+    starts = []
+    monkeypatch.setattr(player_window.QFileDialog, "getOpenFileName", lambda parent, title, start, types: (starts.append(start), ("", ""))[1])
+    folder = tmp_path / "Μουσική, 1"
+    folder.mkdir()
+    song = write_wav(folder / "a.wav")
+    win = PlayerWindow()
+    win.load_file(song)
+    win.close()
+    win = PlayerWindow()  # a new session
+    win.open_dialog()
+    win.settings.setValue("last_dir", str(tmp_path / "deleted"))
+    win.open_dialog()
+    win.close()
+    assert starts == [str(folder), "C:\\"]
+
+
+def test_clear_playlist(app, tmp_path):
+    song = write_wav(tmp_path / "a.wav", seconds=5)
+    win = PlayerWindow()
+    win.load_file(song)
+    assert wait_until(lambda: win.player.position() > 0)
+    win.playlist_panel.layout().itemAt(2).widget().click()
+    QTest.qWait(100)
+    assert win.playlist == [] and win.playlist_view.count() == 0 and win.current is None
+    assert win.player.source().isEmpty() and win.time_label.text() == "0:00 / 0:00"
+    win.play_next()
+    win.play_previous()
+    assert song.is_file()
+    win.load_file(song)  # usable again
+    assert win.playlist == [song]
+    win.close()
+
+
+def test_subtitle_delay_and_wheel_volume(app, tmp_path):
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QKeyEvent, QWheelEvent
+
+    def press(key):
+        win.handle_key(QKeyEvent(QKeyEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+
+    def wheel(widget, delta):
+        QApplication.sendEvent(widget, QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5), QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+
+    win = PlayerWindow()
+    press(Qt.Key.Key_X)
+    assert win.sub_delay == 0  # no external subtitles
+    win.subs = [(1000, 2000, "hi")]
+    press(Qt.Key.Key_X)
+    win._render_subs(1100)
+    assert win._sub_text == ""
+    win._render_subs(1250)
+    assert win._sub_text == "hi"
+    press(Qt.Key.Key_Z)
+    press(Qt.Key.Key_Z)
+    win._render_subs(750)
+    assert win.sub_delay == -250 and win._sub_text == "hi"
+    win.load_file(write_wav(tmp_path / "a.wav"))
+    assert win.sub_delay == 0
+
+    win.volume.setValue(50)
+    wheel(win.video, 120)
+    wheel(win.art, 120)
+    assert win.volume.value() == 60
+    wheel(win.art, -240)
+    wheel(win.lyrics_view, 120)
+    assert win.volume.value() == 50
+    win.close()
+
+
+def test_keys_ignored_while_hidden_or_typing(app, tmp_path):
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QTextEdit
+
+    win = PlayerWindow()
+    hits = []
+    win.handle_key = lambda event: hits.append(event.key()) or True
+    space = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+    assert win.eventFilter(win, space) is False and not hits  # never shown
+    win.show()
+    editor = QTextEdit()
+    editor.show()
+    editor.setFocus()
+    QCoreApplication.processEvents()
+    if QApplication.focusWidget() is editor:  # offscreen focus is best effort
+        assert win.eventFilter(editor, space) is False and not hits
+    editor.clearFocus()
+    editor.close()
+    QCoreApplication.processEvents()
+    assert win.eventFilter(win, space) is True and hits == [Qt.Key.Key_Space]
     win.close()

@@ -291,6 +291,7 @@ class PlayerWindow(QWidget):
         self.lyrics: list[tuple[int, str]] = []
         self.subs: list[tuple[int, int, str]] = []
         self.subs_on = True
+        self.sub_delay = 0  # ms, positive shows subtitles later; per file
         self._sub_text: str | None = None
         self._lyric_index: int | None = None
         self.net = QNetworkAccessManager(self)
@@ -333,6 +334,7 @@ class PlayerWindow(QWidget):
         panel.setContentsMargins(0, 0, 0, 0)
         panel.addWidget(self.filter)
         panel.addWidget(self.playlist_view)
+        panel.addWidget(self._button(None, "Stop and empty the playlist (files are kept)", self.clear_playlist, "Clear"))
         splitter = QSplitter()
         splitter.addWidget(media)
         splitter.addWidget(self.playlist_panel)
@@ -499,6 +501,21 @@ class PlayerWindow(QWidget):
         self._apply_filter(self.filter.text())
         self._play(self.playlist[0] if start is None else start)
 
+    def clear_playlist(self) -> None:
+        self._save_position()
+        self._list_reply = None  # a list still downloading must not refill it
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.current, self.title, self._error = None, "", ""
+        self.playlist, self.epg_urls, self.subs = [], [], []
+        self.playlist_view.clear()
+        self.video.videoSink().setSubtitleText("")
+        self._show_lyrics([])
+        self.setWindowTitle(APP_NAME)
+        self.status.setText("Playlist cleared")
+        self.time_label.setText("0:00 / 0:00")
+        self._update_view()
+
     def _apply_filter(self, text: str) -> None:
         text = text.casefold()
         for i in range(self.playlist_view.count()):
@@ -515,6 +532,7 @@ class PlayerWindow(QWidget):
         self.setWindowTitle(f"{self.title} - {APP_NAME}")
         self.status.setText(self.title)
         self._pending_resume, self.subs, self._sub_text, self._error = 0, [], None, ""
+        self.sub_delay = 0
         self.video.videoSink().setSubtitleText("")
         if isinstance(target, str):
             self._show_lyrics([])
@@ -522,6 +540,7 @@ class PlayerWindow(QWidget):
             self.player.play()
             return
         path = target
+        self.settings.setValue("last_dir", str(path.absolute().parent))
         self._pending_resume = int(self.settings.value(self._resume_key(path), 0))
         local = next((p for p in (path.with_suffix(".lrc"), path.with_suffix(".txt")) if p.is_file()), None)
         # Own .lrc/.txt first (it may be a deliberate pick), then the song's tags; online search comes later.
@@ -571,7 +590,9 @@ class PlayerWindow(QWidget):
 
     def open_dialog(self) -> None:
         exts = " ".join(f"*.{e}" for e in MEDIA_EXTENSIONS + PLAYLIST_EXTENSIONS)
-        start = str(self.local.parent) if self.local else ""
+        start = self.settings.value("last_dir", "C:\\")
+        if not Path(start).is_dir():
+            start = "C:\\"
         name, _ = QFileDialog.getOpenFileName(self, "Open media", start, f"Media ({exts});;All files (*)")
         if name:
             self.load_file(name)
@@ -835,6 +856,7 @@ class PlayerWindow(QWidget):
     def _render_subs(self, pos: int) -> None:
         if not self.subs:
             return
+        pos -= self.sub_delay
         text = ""
         if self.subs_on:
             i = bisect.bisect_right(self.subs, pos, key=lambda cue: cue[0]) - 1
@@ -843,6 +865,14 @@ class PlayerWindow(QWidget):
         if text != self._sub_text:
             self._sub_text = text
             self.video.videoSink().setSubtitleText(text)  # QVideoWidget draws it, fullscreen included
+
+    def change_sub_delay(self, ms: int) -> None:
+        if not self.subs:  # Qt cannot shift embedded tracks
+            self.status.setText("Subtitle delay needs an external subtitle file")
+            return
+        self.sub_delay += ms
+        self.status.setText(f"Subtitle delay: {self.sub_delay / 1000:+.2f} s")
+        self._render_subs(self.player.position())
 
     def cycle_subtitles(self) -> None:
         if self.subs:  # an external file wins over embedded tracks
@@ -929,6 +959,7 @@ class PlayerWindow(QWidget):
         if path != self.current:
             return
         self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(result)), True, None
+        self.sub_delay = 0
         self.status.setText(f"{self.title} | subtitles: {result.name} (V toggles)")
         self._render_subs(self.player.position())
 
@@ -1009,6 +1040,12 @@ class PlayerWindow(QWidget):
         ):
             self.toggle_fullscreen()
             return True
+        # Not over the lyrics: there the wheel scrolls.
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, QWidget) and any(
+            obj is w or w.isAncestorOf(obj) for w in (self.video, self.art)
+        ):
+            self.volume.setValue(self.volume.value() + round(event.angleDelta().y() / 24))  # one notch (120) = 5
+            return True
         return False
 
     def handle_key(self, event: QKeyEvent) -> bool:
@@ -1047,6 +1084,8 @@ class PlayerWindow(QWidget):
             k.Key_H: self.shuffle_btn.toggle,
             k.Key_A: (lambda: self.audio_btn.showMenu()) if ctrl else self.cycle_aspect,
             k.Key_V: self.search_subtitles if ctrl else self.cycle_subtitles,
+            k.Key_Z: lambda: self.change_sub_delay(-250),
+            k.Key_X: lambda: self.change_sub_delay(250),
             k.Key_I: self.show_info,
             k.Key_Y: self.search_lyrics,
             k.Key_O: self.open_dialog if ctrl else None,

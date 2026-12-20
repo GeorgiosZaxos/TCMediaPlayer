@@ -11,7 +11,8 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 ## Features
 
 - Play/pause/stop, click-to-seek bar, time display
-- Folder playlist (every media file next to the opened one): next/previous, shuffle, loop off/one/all, auto-advance
+- Folder playlist (every media file next to the opened one): next/previous, shuffle, loop off/one/all, auto-advance;
+  **Clear** in the playlist panel empties it
 - `.m3u`/`.m3u8` playlists, local or from a URL (e.g. IPTV channel lists), with `#EXTINF` names and a filter box
   that matches name or `group-title`; network streams (http, https, rtsp, HLS, ...) via **Ctrl+U**. Some IPTV
   servers refuse FFmpeg's user agent or are offline: those entries show "Cannot play", press N for the next
@@ -38,7 +39,7 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 |---|---|
 | Space / K | Play / pause |
 | ← / → | Seek 5 s (Shift: 30 s, Ctrl: 60 s) |
-| ↑ / ↓ | Volume |
+| ↑ / ↓, mouse wheel | Volume (the wheel scrolls when over the lyrics) |
 | 0–9 | Jump to 0 %–90 % |
 | Home / End | Start / end |
 | , / . | Previous / next frame (pauses) |
@@ -50,6 +51,7 @@ TC sends to the plugin, edit `MEDIA_EXTENSIONS` in `src/tc_media_player/__init__
 | F, Enter, double-click | Fullscreen |
 | A / Ctrl+A | Cycle aspect / audio track menu |
 | V / Ctrl+V | Cycle subtitles (toggles an external subtitle file) / download subtitles |
+| Z / X | Show external subtitles 0.25 s earlier / later (resets with each file) |
 | Y | Search lyrics |
 | L / H / Ctrl+L | Loop mode / shuffle / playlist panel |
 | I | Media info |
