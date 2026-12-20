@@ -181,12 +181,12 @@ def tag_lyrics(path: Path) -> str:
     return ""
 
 
-def save_tag_lyrics(path: Path, text: str) -> bool:
-    """Store lyrics in the file's own tags; only timed lyrics replace existing ones, and only untimed ones.
+def save_tag_lyrics(path: Path, text: str, overwrite: bool = False) -> bool:
+    """Store lyrics in the file's own tags; unless `overwrite`, only timed lyrics replace existing, untimed ones.
 
     Raises on unsupported/unwritable files."""
     old = tag_lyrics(path)
-    if old and (LRC_TAG.search(old) or not LRC_TAG.search(text)):
+    if old and not overwrite and (LRC_TAG.search(old) or not LRC_TAG.search(text)):
         return False
     audio = mutagen.File(path)
     if audio is None:
@@ -196,6 +196,8 @@ def save_tag_lyrics(path: Path, text: str) -> bool:
         audio.add_tags()
     tags = audio.tags
     if hasattr(tags, "getall"):  # ID3: LRC text in USLT keeps the timing for players (and us) that read it
+        if overwrite:
+            tags.delall("SYLT")  # tag_lyrics reads it before USLT
         frame = next((f for f in tags.getall("USLT") if f.text.strip()), None)
         if frame:  # the one tag_lyrics reads; other languages stay
             frame.encoding, frame.text = 3, text
@@ -813,7 +815,7 @@ class PlayerWindow(QWidget):
             return
         text = pick_lyrics(results, self.player.duration() / 1000)
         if text:
-            self._use_lyrics(path, text)
+            self._use_lyrics(path, text, manual)
         elif greek:
             self._fetch_greek_lyrics(path, greek, manual)
         else:
@@ -857,23 +859,30 @@ class PlayerWindow(QWidget):
         if reply.error() != QNetworkReply.NetworkError.NoError:
             self._lyrics_message(f"Lyrics download failed: {reply.errorString()}")
         elif text := parse_stixoi_song(decode_text(bytes(reply.readAll()))):
-            self._use_lyrics(path, text)
+            self._use_lyrics(path, text, manual)
         else:
             self._lyrics_message("The stixoi.info page has no lyrics (its layout may have changed)")
 
-    def _use_lyrics(self, path: Path, text: str) -> None:
+    def _use_lyrics(self, path: Path, text: str, manual: bool = False) -> None:
+        """Show and save lyrics; a manual search may replace any saved ones, after a confirmation."""
         self._show_lyrics(parse_lyrics(text))
         problems = []
         lrc = path.with_suffix(".lrc")
+        overwrite = manual and (lrc.is_file() or bool(tag_lyrics(path)))
+        if overwrite and QMessageBox.question(
+            self, "Lyrics", f"Overwrite saved lyrics?\n{path.name}"
+        ) != QMessageBox.StandardButton.Yes:
+            self.status.setText("Lyrics shown, not saved")
+            return
         try:  # cache next to the song; "x" never overwrites a user's file
-            if LRC_TAG.search(text) and lrc.is_file() and not LRC_TAG.search(read_text(lrc)):
+            if lrc.is_file() and (overwrite or LRC_TAG.search(text) and not LRC_TAG.search(read_text(lrc))):
                 lrc.rename(unused_path(path.with_suffix(".lrc.bak")))
             with lrc.open("x", encoding="utf-8") as fh:
                 fh.write(text)
         except OSError as exc:
             problems.append(f".lrc not saved ({exc})")
         try:
-            save_tag_lyrics(path, text)
+            save_tag_lyrics(path, text, overwrite)
         except Exception as exc:  # mutagen raises many types; the song file must just stay as it was
             problems.append(f"tag not saved ({exc})")
         if problems:

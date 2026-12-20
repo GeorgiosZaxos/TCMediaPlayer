@@ -587,6 +587,43 @@ def test_timed_lookup_replaces_plain_lyrics(app, tmp_path, no_online_lyrics):
     win.close()
 
 
+def test_manual_search_asks_before_overwriting_lyrics(app, tmp_path, monkeypatch, no_online_lyrics):
+    import json
+    from types import SimpleNamespace
+
+    from mutagen.id3 import SYLT
+    from mutagen.wave import WAVE
+    from PyQt6.QtNetwork import QNetworkReply
+    from PyQt6.QtWidgets import QMessageBox
+
+    song, lrc = write_wav(tmp_path / "a.wav", seconds=3), tmp_path / "a.lrc"
+    tagged = WAVE(song)
+    tagged.add_tags()
+    tagged.tags.add(SYLT(encoding=3, lang="eng", format=2, type=1, text=[("wrong", 500)]))
+    tagged.save()
+    lrc.write_text(GREEK_TIMED, encoding="utf-8")
+    old_tag = tag_lyrics(song)
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(song)
+    assert wait_until(lambda: win.player.duration() > 2000)
+    asked = []
+
+    def search(answer, text):
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or answer)
+        data = json.dumps([{"duration": 3, "plainLyrics": text}]).encode()
+        reply = SimpleNamespace(readAll=lambda: data, error=lambda: QNetworkReply.NetworkError.NoError)
+        win._on_lyrics_reply(reply, song, "some words")
+
+    search(QMessageBox.StandardButton.No, "right")
+    assert win.lyrics == [(-1, "right")] and len(asked) == 1
+    assert lrc.read_text(encoding="utf-8") == GREEK_TIMED and tag_lyrics(song) == old_tag
+    search(QMessageBox.StandardButton.Yes, "right")
+    assert lrc.read_text(encoding="utf-8") == tag_lyrics(song) == "right"
+    assert (tmp_path / "a.lrc.bak").read_text(encoding="utf-8") == GREEK_TIMED
+    win.close()
+
+
 def test_tap_to_sync(app, tmp_path):
     from PyQt6.QtCore import Qt
 
