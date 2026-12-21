@@ -17,7 +17,7 @@ from urllib.parse import urljoin
 
 import mutagen
 from mutagen.id3 import USLT
-from PyQt6.QtCore import QEvent, QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, pyqtSignal
 from PyQt6.QtGui import QAction, QImage, QKeyEvent, QPixmap
 from PyQt6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
 
 from tc_media_player import APP_NAME, MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS
 from tc_media_player.epg import GuideWindow, m3u_epg_urls
+from tc_media_player.icons import icon
 from tc_media_player.win32_embed import embed_widget_into_hwnd, is_valid_hwnd, notify_parent_close, sync_embedded_geometry
 
 SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0)
@@ -361,7 +362,7 @@ class PlayerWindow(QWidget):
         panel.setContentsMargins(0, 0, 0, 0)
         panel.addWidget(self.filter)
         panel.addWidget(self.playlist_view)
-        panel.addWidget(self._button(None, "Stop and empty the playlist (files are kept)", self.clear_playlist, "Clear"))
+        panel.addWidget(self._button("list-x", "Clear", "Stop and empty the playlist (files are kept)", self.clear_playlist))
         splitter = QSplitter()
         splitter.addWidget(media)
         splitter.addWidget(self.playlist_panel)
@@ -375,14 +376,13 @@ class PlayerWindow(QWidget):
         self.status = QLabel()
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        sp = QStyle.StandardPixmap
-        self.play_btn = self._button(sp.SP_MediaPlay, "Play/Pause (Space)", self.toggle_play)
-        self.mute_btn = self._button(sp.SP_MediaVolume, "Mute (M)", self.toggle_mute)
-        self.loop_btn = self._button(None, "Loop mode (L)", self.cycle_loop, LOOP_MODES[0])
-        self.shuffle_btn = self._button(None, "Shuffle (H)", None, "Shuffle")
+        self.play_btn = self._button("play", "Play", "Play/Pause (Space)", self.toggle_play)
+        self.mute_btn = self._button("volume-2", "Mute", "Mute (M)", self.toggle_mute)
+        self.loop_btn = self._button("repeat", LOOP_MODES[0], "Loop mode (L)", self.cycle_loop)
+        self.shuffle_btn = self._button("shuffle", "Shuffle", "Shuffle (H)", None)
         self.shuffle_btn.setCheckable(True)
-        self.audio_btn = self._button(None, "Audio track (Ctrl+A)", None, "Audio")
-        self.sub_btn = self._button(None, "Subtitles (V)", None, "Subs")
+        self.audio_btn = self._button("audio-lines", "Audio", "Audio track (Ctrl+A)", None)
+        self.sub_btn = self._button("captions", "Subs", "Subtitles (V)", None)
         for btn in (self.audio_btn, self.sub_btn):
             btn.setMenu(QMenu(btn))
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -398,26 +398,27 @@ class PlayerWindow(QWidget):
         self.volume.setValue(int(self.settings.value("volume", 80)))
         self.seek.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-        controls = QToolBar()  # overflows into a » menu, so the row never blocks shrinking the window
+        controls = QToolBar(iconSize=QSize(20, 20))
+        controls.setStyleSheet("QToolButton { font-size: 8pt; }")  # the labels under the icons; overflows into a » menu, so the row never blocks shrinking the window
         for w in (
-            self._button(sp.SP_MediaSkipBackward, "Previous (P / PgUp)", self.play_previous),
+            self._button("skip-back", "Prev", "Previous (P / PgUp)", self.play_previous),
             self.play_btn,
-            self._button(sp.SP_MediaStop, "Stop (S)", self.player.stop),
-            self._button(sp.SP_MediaSkipForward, "Next (N / PgDn)", self.play_next),
+            self._button("square", "Stop", "Stop (S)", self.player.stop),
+            self._button("skip-forward", "Next", "Next (N / PgDn)", self.play_next),
             self.loop_btn,
             self.shuffle_btn,
             self.speed,
             self.audio_btn,
             self.sub_btn,
-            self._button(None, "Download subtitles (Ctrl+V)", self.search_subtitles, "Get subs"),
-            self._button(None, "Search lyrics (Y)", self.search_lyrics, "Lyrics"),
-            self._button(None, "Sync plain lyrics: press as each line starts (T)", self.sync_lyrics, "Sync"),
-            self._button(None, "Save frame as PNG (Ctrl+S)", self.snapshot, "Snapshot"),
-            self._button(None, "Media info (I)", self.show_info, "Info"),
-            self._button(sp.SP_TrashIcon, "Delete file and its subtitles/lyrics (Delete)", self.delete_current),
-            self._button(None, "Playlist (Ctrl+L)", self.toggle_playlist, "Playlist"),
-            self._button(None, "Fullscreen (F / Enter / double-click)", self.toggle_fullscreen, "Full"),
-            self._button(sp.SP_DialogOpenButton, "Open file (Ctrl+O)", self.open_dialog),
+            self._button("download", "Get subs", "Download subtitles (Ctrl+V)", self.search_subtitles),
+            self._button("mic-vocal", "Lyrics", "Search lyrics (Y)", self.search_lyrics),
+            self._button("timer", "Sync", "Sync plain lyrics: press as each line starts (T)", self.sync_lyrics),
+            self._button("camera", "Snapshot", "Save frame as PNG (Ctrl+S)", self.snapshot),
+            self._button("info", "Info", "Media info (I)", self.show_info),
+            self._button("trash-2", "Delete", "Delete file and its subtitles/lyrics (Delete)", self.delete_current),
+            self._button("list-music", "Playlist", "Playlist (Ctrl+L)", self.toggle_playlist),
+            self._button("maximize", "Full", "Fullscreen (F / Enter / double-click)", self.toggle_fullscreen),
+            self._button("folder-open", "Open", "Open file (Ctrl+O)", self.open_dialog),
         ):
             controls.addWidget(w)
         controls.addWidget(self.status)
@@ -457,10 +458,12 @@ class PlayerWindow(QWidget):
         if not is_valid_hwnd(self.parent_hwnd):
             QApplication.quit()
 
-    def _button(self, icon, tip: str, slot, text: str = "") -> QToolButton:
-        btn = QToolButton(toolTip=tip, text=text, focusPolicy=Qt.FocusPolicy.NoFocus, autoRaise=True)
-        if icon is not None:
-            btn.setIcon(self.style().standardIcon(icon))
+    def _icon(self, name: str):
+        return icon(name, self.palette().buttonText().color().name())  # follows the light/dark theme
+
+    def _button(self, name: str, text: str, tip: str, slot) -> QToolButton:
+        btn = QToolButton(toolTip=tip, text=text, icon=self._icon(name), focusPolicy=Qt.FocusPolicy.NoFocus, autoRaise=True)
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         if slot is not None:
             btn.clicked.connect(slot)
         return btn
@@ -666,12 +669,14 @@ class PlayerWindow(QWidget):
 
     def toggle_mute(self) -> None:
         self.audio.setMuted(not self.audio.isMuted())
-        sp = QStyle.StandardPixmap
-        self.mute_btn.setIcon(self.style().standardIcon(sp.SP_MediaVolumeMuted if self.audio.isMuted() else sp.SP_MediaVolume))
+        muted = self.audio.isMuted()
+        self.mute_btn.setIcon(self._icon("volume-x" if muted else "volume-2"))
+        self.mute_btn.setText("Unmute" if muted else "Mute")
 
     def cycle_loop(self) -> None:
         self.loop_mode = (self.loop_mode + 1) % len(LOOP_MODES)
         self.loop_btn.setText(LOOP_MODES[self.loop_mode])
+        self.loop_btn.setIcon(self._icon("repeat-1" if self.loop_mode == 1 else "repeat"))
 
     def seek_by(self, ms: int) -> None:
         self.player.setPosition(max(0, min(self.player.duration(), self.player.position() + ms)))
@@ -1054,9 +1059,9 @@ class PlayerWindow(QWidget):
         self._render_subs(pos)
 
     def _on_state(self, state: QMediaPlayer.PlaybackState) -> None:
-        sp = QStyle.StandardPixmap
         playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self.play_btn.setIcon(self.style().standardIcon(sp.SP_MediaPause if playing else sp.SP_MediaPlay))
+        self.play_btn.setIcon(self._icon("pause" if playing else "play"))
+        self.play_btn.setText("Pause" if playing else "Play")
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
         if status == QMediaPlayer.MediaStatus.EndOfMedia and self._taps is not None:

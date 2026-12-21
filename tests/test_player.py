@@ -663,6 +663,21 @@ def test_tap_to_sync(app, tmp_path):
     win.close()
 
 
+def test_every_button_has_icon_label_and_description(app):
+    from PyQt6.QtWidgets import QToolButton
+
+    from tc_media_player.icons import ICONS, icon
+
+    assert all(not icon(name, "#fff").isNull() for name in ICONS)
+    win = PlayerWindow()
+    buttons = [b for b in win.findChildren(QToolButton) if not b.objectName().startswith("qt_") and b.toolTip()]
+    assert len(buttons) >= 19
+    assert [b.toolTip() for b in buttons if b.icon().isNull() or not b.text()] == []
+    win.toggle_mute()
+    assert win.mute_btn.text() == "Unmute"
+    win.close()
+
+
 def test_quits_when_tc_host_window_is_gone(app, monkeypatch):
     import ctypes
 

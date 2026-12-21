@@ -26,7 +26,7 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
 - Resumes long files where you stopped; remembers volume
 
 **Playlists and streams**
-- Plays the rest of the folder: next/previous, shuffle, loop off/one/all; **Clear** empties the list
+- Plays the rest of the folder: next/previous, shuffle, loop off/one/all; **Clear** in the playlist panel empties it
 - `.m3u`/`.m3u8` lists, local or from a URL (e.g. IPTV), with a filter on name or `group-title`, and a TV guide
 - Network streams (http, https, rtsp, HLS, ...). An entry that shows "Cannot play" is offline or refuses FFmpeg's
   user agent; press N for the next
@@ -44,6 +44,8 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   yourself with T
 - Found lyrics are saved as `.lrc` and in the song's tags. Automatically, only timed lyrics replace plain ones; a
   manual search (Y) asks before overwriting. A replaced `.lrc` is kept as `.lrc.bak`; replaced tags are not
+
+Button icons: [Lucide](https://lucide.dev) (ISC license).
 
 Not included: equalizer and audio filters (Qt Multimedia has no API for them), Android (PyQt6 does not run there).
 
