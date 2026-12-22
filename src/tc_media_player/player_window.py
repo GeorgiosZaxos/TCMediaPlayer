@@ -13,7 +13,8 @@ import threading
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin
+import urllib.request
+from urllib.parse import urlencode, urljoin
 
 import mutagen
 from mutagen.id3 import USLT
@@ -25,7 +26,10 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkReques
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
+    QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QInputDialog,
     QHBoxLayout,
@@ -48,7 +52,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from tc_media_player import APP_NAME, MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS
+from tc_media_player import APP_NAME, MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS, VIDEO_EXTENSIONS
 from tc_media_player.epg import GuideWindow, m3u_epg_urls
 from tc_media_player.icons import icon
 from tc_media_player.win32_embed import embed_widget_into_hwnd, is_valid_hwnd, notify_parent_close, sync_embedded_geometry
@@ -83,11 +87,71 @@ def format_time(ms: int) -> str:
 
 
 def folder_playlist(path: Path) -> list[Path]:
-    """All media files next to `path`, sorted by name; `path` itself always included."""
-    files = [p for p in path.parent.iterdir() if p.is_file() and p.suffix[1:].lower() in MEDIA_EXTENSIONS]
-    if path not in files:
+    """All media files in folder `path`, or next to file `path` (itself always included), sorted by name."""
+    folder = path if path.is_dir() else path.parent
+    files = [p for p in folder.iterdir() if p.is_file() and p.suffix[1:].lower() in MEDIA_EXTENSIONS]
+    if not path.is_dir() and path not in files:
         files.append(path)
     return sorted(files, key=lambda p: p.name.lower())
+
+
+def subtitle_files(path: Path) -> list[Path]:
+    """Subtitle sidecars of `path`: "Movie.srt" first, then variants like "Movie.en.srt"."""
+    return sorted(
+        (p for ext in SUB_EXTENSIONS for p in path.parent.glob(f"{glob.escape(path.stem)}*.{ext}")),
+        key=lambda p: (p.stem != path.stem, p.name.lower()),
+    )
+
+
+def missing_extras(files: list[Path]) -> tuple[list[Path], list[Path]]:
+    """(videos without subtitle files, songs without .lrc/.txt or tag lyrics)."""
+    videos = [p for p in files if p.suffix[1:].lower() in VIDEO_EXTENSIONS]
+    songs = [p for p in files if p not in videos]
+    return (
+        [p for p in videos if not subtitle_files(p)],
+        [p for p in songs if not (p.with_suffix(".lrc").is_file() or p.with_suffix(".txt").is_file() or tag_lyrics(p))],
+    )
+
+
+def fetch_best_subtitles(path: Path, langs: str) -> list[Path]:
+    """Download the best subtitle per language for a video; returns the saved files."""
+    import subliminal  # heavy import, only when asked
+    from babelfish import Language
+
+    if not subliminal.region.is_configured:
+        subliminal.region.configure("dogpile.cache.memory", replace_existing_backend=True)
+    video = subliminal.refine(subliminal.scan_video(str(path)), refiners=("hash",))
+    languages = {Language.fromietf(code.strip()) for code in langs.split(",") if code.strip()}
+    saved = []
+    for sub in subliminal.download_best_subtitles({video}, languages).get(video, []):
+        if sub.content and sub.is_valid():
+            target = unused_path(Path(sub.get_path(video)))
+            target.write_text(sub.text, encoding="utf-8")
+            saved.append(target)
+    return saved
+
+
+def fetch_best_lyrics(path: Path) -> list[Path]:
+    """Best LRCLIB lyrics for a song, saved as its .lrc (the song file is not touched); [] if none."""
+    try:
+        audio = mutagen.File(path, easy=True)
+    except Exception:  # damaged/unknown file: the name still says what the song is
+        audio = None
+    tags =getattr(audio, "tags", None) or {}
+    title, artist = (tags.get("title") or [""])[0], (tags.get("artist") or [""])[0]
+    if not title:  # "Artist - Title.mp3"
+        artist, _, title = path.stem.rpartition(" - ")
+    query = {"track_name": title.strip()} | ({"artist_name": artist.strip()} if artist.strip() else {})
+    request = urllib.request.Request(f"{LYRICS_API}?{urlencode(query)}", headers={"User-Agent": APP_NAME})
+    with urllib.request.urlopen(request, timeout=15) as reply:
+        results = json.loads(reply.read())
+    text = pick_lyrics(results, getattr(getattr(audio, "info", None), "length", 0) or 0)
+    if not text:
+        return []
+    lrc = path.with_suffix(".lrc")
+    with lrc.open("x", encoding="utf-8") as fh:  # "x": never overwrite a file that appeared meanwhile
+        fh.write(text)
+    return [lrc]
 
 
 def unused_path(path: Path) -> Path:
@@ -361,8 +425,13 @@ class PlayerWindow(QWidget):
         panel = QVBoxLayout(self.playlist_panel)
         panel.setContentsMargins(0, 0, 0, 0)
         panel.addWidget(self.filter)
+        self.auto_fetch = QCheckBox("Fetch missing subtitles/lyrics")
+        self.auto_fetch.setToolTip("When a folder opens, download the best subtitles for videos and lyrics for songs that have none")
+        self.auto_fetch.setChecked(bool(self.settings.value("auto_fetch_extras", False, bool)))
+        self._scan_id, self._scanned_dirs = 0, set()
         panel.addWidget(self.playlist_view)
         panel.addWidget(self._button("list-x", "Clear", "Stop and empty the playlist (files are kept)", self.clear_playlist))
+        panel.addWidget(self.auto_fetch)
         splitter = QSplitter()
         splitter.addWidget(media)
         splitter.addWidget(self.playlist_panel)
@@ -374,6 +443,10 @@ class PlayerWindow(QWidget):
         self.time_label = QLabel("0:00 / 0:00")
 
         self.status = QLabel()
+        # The playing file's name above the video; the full path is in its tooltip.
+        self.file_label = QLabel(textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.file_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.file_label.setStyleSheet("font-weight: bold; padding: 2px 4px;")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         self.play_btn = self._button("play", "Play", "Play/Pause (Space)", self.toggle_play)
@@ -431,6 +504,7 @@ class PlayerWindow(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
+        layout.addWidget(self.file_label)
         layout.addWidget(splitter, 1)
         layout.addLayout(seek_row)
         layout.addWidget(controls)
@@ -489,7 +563,14 @@ class PlayerWindow(QWidget):
                 self._set_playlist([(target, target, {})])
             return
         path = Path(target)
-        if not path.is_file():
+        if path.is_dir():
+            files = folder_playlist(path)
+            if files:
+                self._set_playlist([(p, p.name, {}) for p in files])
+                self._scan_folder(files)
+            else:
+                self.status.setText(f"No media in {path}")
+        elif not path.is_file():
             self.status.setText(f"Not found: {path}")
         elif path.suffix[1:].lower() in PLAYLIST_EXTENSIONS:
             self._open_list(read_text(path), path)
@@ -497,6 +578,52 @@ class PlayerWindow(QWidget):
             self._play(path)
         else:
             self._set_playlist([(p, p.name, {}) for p in folder_playlist(path)], path)
+            self._scan_folder(self.playlist)
+
+    def _scan_folder(self, files: list[Path]) -> None:
+        """With the box ticked, fetch the best subtitles/lyrics for every file of a newly opened folder lacking them."""
+        folder = files[0].parent if files else None
+        if not self.auto_fetch.isChecked() or folder is None or folder in self._scanned_dirs:
+            return
+        self._scanned_dirs.add(folder)  # once per session: files with nothing online are not asked again on every open
+        self._scan_id += 1
+        scan, langs = self._scan_id, str(self.settings.value("subtitle_languages", "en"))
+
+        def work():
+            videos, songs = missing_extras(files)
+            todo, got = videos + songs, 0
+            for i, path in enumerate(todo, 1):
+                if scan != self._scan_id:  # another folder was opened: stop
+                    return None
+                self._bg_done.emit(self.status.setText, f"Fetching subtitles/lyrics {i}/{len(todo)}: {path.name}")
+                try:  # one file failing (no match, provider down) must not stop the rest
+                    saved = fetch_best_subtitles(path, langs) if path in videos else fetch_best_lyrics(path)
+                except Exception:
+                    saved = []
+                if saved:
+                    got += 1
+                    self._bg_done.emit(self._on_extra_saved, (path, saved[0]))
+            return got, len(todo)
+
+        self._in_background(work, self._on_scan_done)
+
+    def _on_scan_done(self, result) -> None:
+        if isinstance(result, tuple):
+            got, todo = result
+            self.status.setText(f"Folder scan: fetched {got} of {todo} missing subtitles/lyrics" if todo else "Folder scan: nothing missing")
+        elif isinstance(result, Exception):
+            self.status.setText(f"Folder scan failed: {result}")
+
+    def _on_extra_saved(self, item: tuple[Path, Path]) -> None:
+        """Show what the folder scan fetched if it belongs to the file now playing."""
+        path, saved = item
+        if path != self.current:
+            return
+        if saved.suffix == ".lrc":
+            self._show_lyrics(parse_lyrics(read_text(saved)))
+        else:
+            self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(saved)), True, None
+            self._render_subs(self.player.position())
 
     def _on_list_reply(self, reply: QNetworkReply) -> None:
         reply.deleteLater()
@@ -535,6 +662,7 @@ class PlayerWindow(QWidget):
     def clear_playlist(self) -> None:
         self._save_position()
         self._list_reply = None  # a list still downloading must not refill it
+        self._scan_id += 1  # stops a folder scan still running
         self.player.stop()
         self.player.setSource(QUrl())
         self.current, self.title, self._error = None, "", ""
@@ -544,6 +672,8 @@ class PlayerWindow(QWidget):
         self._show_lyrics([])
         self.setWindowTitle(APP_NAME)
         self.status.setText("Playlist cleared")
+        self.file_label.clear()
+        self.file_label.setToolTip("")
         self.time_label.setText("0:00 / 0:00")
         self._update_view()
 
@@ -562,6 +692,8 @@ class PlayerWindow(QWidget):
         self.title = self.playlist_view.item(row).text()
         self.setWindowTitle(f"{self.title} - {APP_NAME}")
         self.status.setText(self.title)
+        self.file_label.setText(target.name if isinstance(target, Path) else str(target))
+        self.file_label.setToolTip(str(target))
         self._pending_resume, self.subs, self._sub_text, self._error = 0, [], None, ""
         self.sub_delay = 0
         self.video.videoSink().setSubtitleText("")
@@ -577,11 +709,7 @@ class PlayerWindow(QWidget):
         # Own .lrc/.txt first (it may be a deliberate pick), then the song's tags; online search comes later.
         text = read_text(local) if local else tag_lyrics(path)
         self._show_lyrics(parse_lyrics(text) if text else [])
-        # "Movie.srt" first, then variants like "Movie.en.srt"
-        subs = sorted(
-            (p for ext in SUB_EXTENSIONS for p in path.parent.glob(f"{glob.escape(path.stem)}*.{ext}")),
-            key=lambda p: (p.stem != path.stem, p.name.lower()),
-        )
+        subs = subtitle_files(path)
         self.subs = parse_subtitles(read_text(subs[0])) if subs else []
         if subs:
             self.status.setText(f"{self.title} | subtitles: {subs[0].name} (V toggles)")
@@ -618,6 +746,9 @@ class PlayerWindow(QWidget):
         self.status.setText(f"Deleted {deleted} file(s)" + (f"; could not delete {', '.join(failed)}" if failed else ""))
         if self.playlist:
             self._play(self.playlist[min(row, len(self.playlist) - 1)])
+        else:
+            self.file_label.clear()
+            self.file_label.setToolTip("")
 
     def open_dialog(self) -> None:
         exts = " ".join(f"*.{e}" for e in MEDIA_EXTENSIONS + PLAYLIST_EXTENSIONS)
@@ -1013,24 +1144,51 @@ class PlayerWindow(QWidget):
             self.status.setText("No subtitles found")
             return
         found = found[:40]
-        labels = [f"{i + 1}. [{s.language}] {s.info or s.id}  ({s.provider_name})" for i, s in enumerate(found)]
-        label, ok = QInputDialog.getItem(self, "Download subtitles", "Best matches first:", labels, 0, False)
-        if not ok:
+        picked = self._pick_subtitles(found)
+        if not picked:
             return
-        sub = found[labels.index(label)]
-        self.status.setText(f"Downloading subtitles from {sub.provider_name}…")
+        self.status.setText(f"Downloading {len(picked)} subtitle file(s)…")
 
         def fetch():
             import subliminal
 
-            subliminal.download_subtitles([sub])
-            if not sub.content or not sub.is_valid():
-                raise ValueError(f"{sub.provider_name} sent no usable file")
-            target = unused_path(Path(sub.get_path(video)))
-            target.write_text(sub.text, encoding="utf-8")
-            return target
+            subliminal.download_subtitles(picked)
+            saved = []
+            for sub in picked:
+                if sub.content and sub.is_valid():  # one bad file must not cost the others
+                    target = unused_path(Path(sub.get_path(video)))
+                    target.write_text(sub.text, encoding="utf-8")
+                    saved.append(target)
+            if not saved:
+                raise ValueError("the providers sent no usable file")
+            return saved
 
         self._in_background(fetch, lambda result: self._on_subtitle_saved(path, result))
+
+    def _pick_subtitles(self, found: list) -> list:
+        """Tick-box list of matches, best first; returns the ticked ones."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Download subtitles")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Best matches first. Tick every file to download:"))
+        lst = QListWidget()
+        lst.setAccessibleName("Subtitle matches")
+        for i, s in enumerate(found):
+            item = QListWidgetItem(f"{i + 1}. [{s.language}] {s.info or s.id}  ({s.provider_name})")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if i == 0 else Qt.CheckState.Unchecked)
+            lst.addItem(item)
+        lst.setCurrentRow(0)
+        lay.addWidget(lst)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Download")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        dlg.resize(640, 420)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return []
+        return [s for i, s in enumerate(found) if lst.item(i).checkState() == Qt.CheckState.Checked]
 
     def _on_subtitle_saved(self, path: Path, result) -> None:
         if isinstance(result, Exception):
@@ -1038,9 +1196,11 @@ class PlayerWindow(QWidget):
             return
         if path != self.current:
             return
-        self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(result)), True, None
+        first = result[0]  # the best ticked match plays; the rest sit next to the video for later
+        self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(first)), True, None
         self.sub_delay = 0
-        self.status.setText(f"{self.title} | subtitles: {result.name} (V toggles)")
+        more = f" (+{len(result) - 1} more saved)" if len(result) > 1 else ""
+        self.status.setText(f"{self.title} | subtitles: {first.name}{more} (V toggles)")
         self._render_subs(self.player.position())
 
     # ----------------------------------------------------------- player events
@@ -1237,6 +1397,7 @@ class PlayerWindow(QWidget):
         self._save_position()
         self.settings.setValue("volume", self.volume.value())
         self.settings.setValue("playlist_visible", self.playlist_panel.isVisible())
+        self.settings.setValue("auto_fetch_extras", self.auto_fetch.isChecked())
         self.settings.sync()
 
     def closeEvent(self, event) -> None:  # noqa: N802

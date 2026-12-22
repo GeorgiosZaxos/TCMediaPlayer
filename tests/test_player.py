@@ -817,3 +817,14 @@ def test_keys_ignored_while_hidden_or_typing(app, tmp_path):
     QCoreApplication.processEvents()
     assert win.eventFilter(win, space) is True and hits == [Qt.Key.Key_Space]
     win.close()
+
+
+def test_missing_extras_and_folder_open(tmp_path):
+    from tc_media_player.player_window import folder_playlist, missing_extras
+
+    for name in ("a.mp4", "a.en.srt", "b.mkv", "s1.mp3", "s1.lrc", "s2.flac", "notes.txt"):
+        (tmp_path / name).write_bytes(b"")
+    files = folder_playlist(tmp_path)
+    assert [p.name for p in files] == ["a.mp4", "b.mkv", "s1.mp3", "s2.flac"]
+    videos, songs = missing_extras(files)
+    assert [p.name for p in videos] == ["b.mkv"] and [p.name for p in songs] == ["s2.flac"]
