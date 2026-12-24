@@ -210,6 +210,24 @@ static BOOL ResolvePathsFromIni(WCHAR* pythonExe, size_t pyLen, WCHAR* viewerScr
 }
 
 static WCHAR g_setupNote[MAX_PATH * 2 + 256];
+static BOOL g_setupStarted = FALSE;  /* once per TC session, so F3 on several files starts one install */
+
+/* Runs setup.cmd in a visible console (elevated when the plugin folder is read-only, e.g. Program Files). */
+static BOOL StartSetup(void) {
+    WCHAR setup[MAX_PATH];
+    WCHAR probe[MAX_PATH];
+    _snwprintf_s(setup, _countof(setup), _TRUNCATE, L"%s\\setup.cmd", g_dllDir);
+    if (GetFileAttributesW(setup) == INVALID_FILE_ATTRIBUTES) {
+        return FALSE;  /* dev install: the ini points at a Python elsewhere */
+    }
+    _snwprintf_s(probe, _countof(probe), _TRUNCATE, L"%s\\.write_test", g_dllDir);
+    HANDLE h = CreateFileW(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    BOOL writable = h != INVALID_HANDLE_VALUE;
+    if (writable) {
+        CloseHandle(h);
+    }
+    return (INT_PTR)ShellExecuteW(NULL, writable ? L"open" : L"runas", setup, NULL, g_dllDir, SW_SHOWNORMAL) > 32;
+}
 
 TC_EXPORT void __stdcall ListGetDetectString(char* DetectString, int maxlen) {
     if (!DetectString || maxlen <= 0) {
@@ -257,12 +275,24 @@ TC_EXPORT HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFl
         return NULL;
     }
     if (!ready) {
-        _snwprintf_s(
-            g_setupNote, _countof(g_setupNote), _TRUNCATE,
-            L"TCMediaPlayer is not set up yet.\r\n\r\nRun setup.cmd once in:\r\n%s\r\n\r\n"
-            L"It needs Python 3.13 or newer. Python not found: %s",
-            g_dllDir, pythonExe
-        );
+        if (!g_setupStarted) {
+            g_setupStarted = StartSetup();
+        }
+        if (g_setupStarted) {
+            _snwprintf_s(
+                g_setupNote, _countof(g_setupNote), _TRUNCATE,
+                L"Setting up TCMediaPlayer...\r\n\r\nA console window is installing PyQt6, mutagen and subliminal.\r\n"
+                L"Press F3 again when it says \"TCMediaPlayer is ready\".\r\n\r\nPlugin folder: %s",
+                g_dllDir
+            );
+        } else {
+            _snwprintf_s(
+                g_setupNote, _countof(g_setupNote), _TRUNCATE,
+                L"TCMediaPlayer is not set up yet.\r\n\r\nRun setup.cmd once in:\r\n%s\r\n\r\n"
+                L"It needs Python 3.13 or newer. Python not found: %s",
+                g_dllDir, pythonExe
+            );
+        }
         SetPropW(host, L"TCMediaPlayerNote", (HANDLE)g_setupNote);
         InvalidateRect(host, NULL, TRUE);
         return host;

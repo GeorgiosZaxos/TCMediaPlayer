@@ -11,8 +11,9 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
 **Total Commander, any PC** (needs Python 3.13+)
 
 1. Open `TCMediaPlayer_x64_TC_Plugin.zip` ([how to build it](#build)) in TC and confirm the plugin install.
-2. Run `setup.cmd` once in the plugin folder; it installs the Python packages into a `.venv` there. If TC lives
-   under Program Files, run it as administrator.
+2. Press F3 on a media file: the plugin starts `setup.cmd` in a console window, which installs the Python packages
+   into a `.venv` in the plugin folder (asking for administrator rights if that folder is under Program Files).
+   Press F3 again when it says "TCMediaPlayer is ready". Needs Python 3.13+; you can also run `setup.cmd` yourself.
 3. In TC's Lister plugin list, move TCMediaPlayer above the built-in `mmedia`, or mmedia keeps opening media files.
 
 **Standalone, no Python needed:** copy the whole `dist\exe\TCMediaPlayer` folder ([how to build it](#build)) and run

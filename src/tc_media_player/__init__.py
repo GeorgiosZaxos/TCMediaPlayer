@@ -1,7 +1,7 @@
 """Total Commander Lister (WLX64) video/audio player built with Python 3.13 + PyQt6."""
 
 APP_NAME = "TCMediaPlayer"
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 # FFmpeg (Qt Multimedia backend) demuxes far more, but these are what TC should hand us.
 VIDEO_EXTENSIONS = (
