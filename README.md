@@ -22,17 +22,27 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
 
 **Playback**
 - Click-to-seek bar, frame step, speed 0.25× to 4×, aspect modes (fit / crop / stretch), fullscreen
+- Video zoom 100% to 400% in 25% steps; the bottom of the picture stays in view so subtitles do too
 - Audio track choice, media info, and saving the current frame as a PNG in your Pictures folder
 - Resumes long files where you stopped; remembers volume
 
 **Playlists and streams**
 - Plays the rest of the folder: next/previous, shuffle, loop off/one/all; **Clear** in the playlist panel empties it
-- `.m3u`/`.m3u8` lists, local or from a URL (e.g. IPTV), with a filter on name or `group-title`, and a TV guide
+- `.m3u`/`.m3u8` lists, local or from a URL (e.g. IPTV), with a filter on name or `group-title`, and a TV guide;
+  a new list starts with the first entry the filter shows
+- **Live TV** menu of playlist sources: by default [Free-TV](https://github.com/Free-TV/IPTV) (every country; type
+  one, e.g. Greece, in the playlist filter), [iptv-org](https://github.com/iptv-org/iptv) Europe and North America,
+  and [IPTV Nexus](https://github.com/dearbulut/iptv) (all working channels, Greek-language, and 14 European
+  countries plus the USA), then [Pluto TV and Samsung TV Plus](https://github.com/BuddyChewChew/app-m3u-generator)
+  for Germany, UK, France, Italy, Spain and the USA, and [free-us-tv](https://github.com/Smore10/free-us-tv)
+  (US Pluto, Samsung, Plex and Roku in one list); all but Free-TV come with a TV guide. **Edit sources…** opens `%APPDATA%\TCMediaPlayer\live_tv.json`, a list of
+  `{"name": ..., "url": ...}` entries; a url may also be a local `.m3u` file. Changes apply the next time the menu opens
 - Network streams (http, https, rtsp, HLS, ...). An entry that shows "Cannot play" is offline or refuses FFmpeg's
   user agent; press N for the next
 
 **Subtitles**
-- Embedded tracks, or `.srt`/`.ass`/`.ssa` files next to the video, with adjustable delay
+- Embedded tracks and every `.srt`/`.ass`/`.ssa` file next to the video, all in the Subs menu; files get
+  adjustable delay. Non-UTF-8 files are read in their detected codepage (Greek, Cyrillic, ...), else Windows-1252
 - Download from OpenSubtitles, Podnapisi, Addic7ed, Gestdown and more via
   [subliminal](https://github.com/Diaoul/subliminal); saved as `Movie.en.srt`, never over an existing file
 
@@ -66,7 +76,8 @@ Not included: equalizer and audio filters (Qt Multimedia has no API for them), A
 | M | Mute |
 | F, Enter, double-click | Fullscreen |
 | A / Ctrl+A | Cycle aspect / audio track menu |
-| V / Ctrl+V | Cycle subtitles (toggles an external subtitle file) / download subtitles |
+| + / - , Ctrl+wheel | Zoom the video in / out |
+| V / Ctrl+V | Next subtitles: off, embedded tracks, files / download subtitles |
 | Z / X | Show external subtitles 0.25 s earlier / later (resets with each file) |
 | Y | Search lyrics (asks before overwriting saved ones) |
 | T | Sync plain lyrics: restarts the song, then press T as each line starts (← to redo, Esc cancels) |

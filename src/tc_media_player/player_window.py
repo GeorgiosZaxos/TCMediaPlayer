@@ -19,7 +19,7 @@ from urllib.parse import urlencode, urljoin
 import mutagen
 from mutagen.id3 import USLT
 from PyQt6.QtCore import QEvent, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, pyqtSignal
-from PyQt6.QtGui import QAction, QImage, QKeyEvent, QPixmap
+from PyQt6.QtGui import QAction, QDesktopServices, QImage, QKeyEvent, QPixmap
 from PyQt6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -67,6 +67,30 @@ ASPECT_MODES = (
 RESUME_MIN_MS = 10_000
 LYRICS_API = "https://lrclib.net/api/search"
 GREEK_LYRICS = "https://stixoi.info"  # LRCLIB has almost no Greek songs
+FREE_TV = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"  # every country, as group-title
+NEXUS = "https://dearbulut.github.io/iptv/playlists"  # health-checked twice a day; country lists carry a TV guide
+NEXUS_COUNTRIES = {
+    "us": "USA", "uk": "United Kingdom", "ie": "Ireland", "de": "Germany", "at": "Austria", "ch": "Switzerland",
+    "fr": "France", "be": "Belgium", "nl": "Netherlands", "it": "Italy", "es": "Spain", "pt": "Portugal",
+    "pl": "Poland", "se": "Sweden",
+}
+# Pluto TV / Samsung TV Plus per country, each list pointing at its own guide; streams go through the jmp2.uk relay
+FAST = "https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists"
+FAST_COUNTRIES = {"de": "Germany", "gb": "United Kingdom", "fr": "France", "it": "Italy", "es": "Spain", "us": "USA"}
+# Written to live_tv.json on first use; the user edits that file to add, remove or reorder sources.
+LIVE_TV_DEFAULTS = [
+    {"name": "Free-TV: free channels of every country (type one in the filter)", "url": FREE_TV},
+    {"name": "IPTV Nexus: all working channels, with TV guide", "url": f"{NEXUS}/online.m3u"},
+    {"name": "iptv-org: Europe, with TV guide", "url": "https://iptv-org.github.io/iptv/regions/eur.m3u"},
+    {"name": "iptv-org: North America, with TV guide", "url": "https://iptv-org.github.io/iptv/regions/nam.m3u"},
+    {"name": "IPTV Nexus: Greek-language (Greece, Cyprus, ...)", "url": f"{NEXUS}/language/ell.m3u"},
+    *({"name": f"IPTV Nexus: {name}", "url": f"{NEXUS}/country/{code}.m3u"} for code, name in NEXUS_COUNTRIES.items()),
+    *({"name": f"{service}: {name}, with TV guide", "url": f"{FAST}/{prefix}_{code}.m3u"}
+      for service, prefix in (("Pluto TV", "plutotv"), ("Samsung TV Plus", "samsungtvplus"))
+      for code, name in FAST_COUNTRIES.items()),
+    {"name": "free-us-tv: Pluto, Samsung, Plex, Roku (US, with TV guide)",
+     "url": "https://raw.githubusercontent.com/Smore10/free-us-tv/main/playlist.m3u"},
+]
 GREEK = re.compile("[Ͱ-Ͽἀ-῿]")
 LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 SUB_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d+)")
@@ -163,15 +187,39 @@ def unused_path(path: Path) -> Path:
     return path
 
 
+def live_tv_sources(path: Path) -> list[tuple[str, str]]:
+    """`(name, url)` of each Live TV source in the user's JSON file, which is created with the defaults if missing.
+
+    Entries without a text name and url are skipped; raises OSError or ValueError if the file cannot be read."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(LIVE_TV_DEFAULTS, indent=2, ensure_ascii=False), encoding="utf-8")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))  # -sig: Notepad may add a BOM
+    return [
+        (s["name"].strip(), s["url"].strip())
+        for s in (data if isinstance(data, list) else [])
+        if isinstance(s, dict) and isinstance(s.get("name"), str) and isinstance(s.get("url"), str) and s["url"].strip()
+    ]
+
+
 def read_text(path: Path) -> str:
     return decode_text(path.read_bytes())
 
 
 def decode_text(data: bytes) -> str:
-    """Sidecar and playlist text: UTF-8 if valid, else the common Windows legacy encoding."""
+    """Sidecar and playlist text: UTF-8 if valid, else a detected legacy codepage (Greek cp1253, ...), else cp1252."""
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
+        pass
+    import chardet  # comes with subliminal
+
+    guess = chardet.detect(data[:65536])
+    # Non-Latin codepages score 0.15+, while short Latin text gets wild guesses (French as Arabic) below 0.05.
+    encoding = guess["encoding"] if guess["confidence"] >= 0.1 else "cp1252"
+    try:
+        return data.decode(encoding or "cp1252", errors="replace")
+    except LookupError:  # a codepage name Python does not know
         return data.decode("cp1252", errors="replace")
 
 
@@ -380,8 +428,9 @@ class PlayerWindow(QWidget):
         self.aspect_index = 0
         self._pending_resume = 0
         self.lyrics: list[tuple[int, str]] = []
-        self.subs: list[tuple[int, int, str]] = []
-        self.subs_on = True
+        self.subs: list[tuple[int, int, str]] = []  # cues of sub_file
+        self.sub_files: list[Path] = []  # external subtitle files of the current video
+        self.sub_file: Path | None = None  # the external file shown, None for an embedded track or off
         self.sub_delay = 0  # ms, positive shows subtitles later; per file
         self._sub_text: str | None = None
         self._lyric_index: int | None = None
@@ -391,13 +440,21 @@ class PlayerWindow(QWidget):
         self.setWindowTitle(APP_NAME)
         self.resize(960, 600)
         self.setAcceptDrops(True)
-        self.setStyleSheet("#artPage, QLabel#art, QTextBrowser#lyrics { background: #111; color: #ddd; border: none; }")
+        self.setStyleSheet(
+            "#artPage, QLabel#art, QTextBrowser#lyrics { background: #111; color: #ddd; border: none; }"
+            " #videoBox { background: black; }"
+        )
 
         self.audio = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio)
-        self.video = QVideoWidget()
+        # Zoom makes the video bigger than this box, which clips it; this box is what goes fullscreen.
+        self.video_box = QWidget(objectName="videoBox")
+        self.video_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.video = QVideoWidget(self.video_box)
+        self.zoom = 1.0
         self.player.setVideoOutput(self.video)
+        self.video.videoSink().videoSizeChanged.connect(self._place_video)
 
         self.art = QLabel(alignment=Qt.AlignmentFlag.AlignCenter, objectName="art")
         self.art.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -414,7 +471,7 @@ class PlayerWindow(QWidget):
         media = QWidget()
         box = QVBoxLayout(media)
         box.setContentsMargins(0, 0, 0, 0)
-        box.addWidget(self.video)
+        box.addWidget(self.video_box)
         box.addWidget(self.art_page)
 
         self.playlist_view = QListWidget()
@@ -456,9 +513,11 @@ class PlayerWindow(QWidget):
         self.shuffle_btn.setCheckable(True)
         self.audio_btn = self._button("audio-lines", "Audio", "Audio track (Ctrl+A)", None)
         self.sub_btn = self._button("captions", "Subs", "Subtitles (V)", None)
-        for btn in (self.audio_btn, self.sub_btn):
+        self.tv_btn = self._button("tv", "Live TV", "Live TV playlists (Edit sources… changes the list)", None)
+        for btn in (self.audio_btn, self.sub_btn, self.tv_btn):
             btn.setMenu(QMenu(btn))
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.tv_btn.menu().aboutToShow.connect(self._fill_tv_menu)  # re-read each time, so edits need no restart
 
         self.speed = QComboBox(focusPolicy=Qt.FocusPolicy.NoFocus, toolTip="Speed ([ / ] / Backspace)")
         self.speed.addItems([f"{s:g}x" for s in SPEEDS])
@@ -491,6 +550,9 @@ class PlayerWindow(QWidget):
             self._button("trash-2", "Delete", "Delete file and its subtitles/lyrics (Delete)", self.delete_current),
             self._button("list-music", "Playlist", "Playlist (Ctrl+L)", self.toggle_playlist),
             self._button("maximize", "Full", "Fullscreen (F / Enter / double-click)", self.toggle_fullscreen),
+            self._button("zoom-in", "Zoom in", "Zoom the video in (+ / Ctrl+wheel)", lambda: self.change_zoom(1)),
+            self._button("zoom-out", "Zoom out", "Zoom the video out (-)", lambda: self.change_zoom(-1)),
+            self.tv_btn,
             self._button("folder-open", "Open", "Open file (Ctrl+O)", self.open_dialog),
         ):
             controls.addWidget(w)
@@ -622,8 +684,8 @@ class PlayerWindow(QWidget):
         if saved.suffix == ".lrc":
             self._show_lyrics(parse_lyrics(read_text(saved)))
         else:
-            self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(saved)), True, None
-            self._render_subs(self.player.position())
+            self.sub_files = subtitle_files(path)
+            self._select_sub(saved)
 
     def _on_list_reply(self, reply: QNetworkReply) -> None:
         reply.deleteLater()
@@ -657,7 +719,9 @@ class PlayerWindow(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, attrs)
             self.playlist_view.addItem(item)
         self._apply_filter(self.filter.text())
-        self._play(self.playlist[0] if start is None else start)
+        if start is None:  # the first entry the filter shows: with "Greece" typed, not an Albanian channel
+            start = next((p for i, p in enumerate(self.playlist) if not self.playlist_view.item(i).isHidden()), self.playlist[0])
+        self._play(start)
 
     def clear_playlist(self) -> None:
         self._save_position()
@@ -666,7 +730,7 @@ class PlayerWindow(QWidget):
         self.player.stop()
         self.player.setSource(QUrl())
         self.current, self.title, self._error = None, "", ""
-        self.playlist, self.epg_urls, self.subs = [], [], []
+        self.playlist, self.epg_urls, self.subs, self.sub_files, self.sub_file = [], [], [], [], None
         self.playlist_view.clear()
         self.video.videoSink().setSubtitleText("")
         self._show_lyrics([])
@@ -695,6 +759,7 @@ class PlayerWindow(QWidget):
         self.file_label.setText(target.name if isinstance(target, Path) else str(target))
         self.file_label.setToolTip(str(target))
         self._pending_resume, self.subs, self._sub_text, self._error = 0, [], None, ""
+        self.sub_files, self.sub_file = [], None
         self.sub_delay = 0
         self.video.videoSink().setSubtitleText("")
         if isinstance(target, str):
@@ -709,10 +774,10 @@ class PlayerWindow(QWidget):
         # Own .lrc/.txt first (it may be a deliberate pick), then the song's tags; online search comes later.
         text = read_text(local) if local else tag_lyrics(path)
         self._show_lyrics(parse_lyrics(text) if text else [])
-        subs = subtitle_files(path)
-        self.subs = parse_subtitles(read_text(subs[0])) if subs else []
-        if subs:
-            self.status.setText(f"{self.title} | subtitles: {subs[0].name} (V toggles)")
+        self.sub_files = subtitle_files(path)
+        if self.sub_files:
+            self._select_sub(self.sub_files[0])
+            self.status.setText(f"{self.title} | subtitles: {self.sub_files[0].name} (V switches)")
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.play()
 
@@ -828,17 +893,57 @@ class PlayerWindow(QWidget):
     def toggle_playlist(self) -> None:
         self.playlist_panel.setVisible(not self.playlist_panel.isVisible())
 
+    @property
+    def tv_sources_path(self) -> Path:
+        return Path(self.settings.fileName()).parent / "live_tv.json"  # next to the settings, e.g. %APPDATA%\TCMediaPlayer
+
+    def _fill_tv_menu(self) -> None:
+        menu = self.tv_btn.menu()
+        menu.clear()
+        try:
+            sources = live_tv_sources(self.tv_sources_path)
+        except (OSError, ValueError) as exc:  # a typo in the user's file must not break the menu
+            sources = []
+            self.status.setText(f"Cannot read {self.tv_sources_path.name}: {exc}")
+        for name, url in sources:
+            menu.addAction(name or url, lambda _=False, url=url: self.live_tv(url))
+        menu.addSeparator()
+        menu.addAction("Edit sources…", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.tv_sources_path))))
+
+    def live_tv(self, source: str) -> None:
+        """Open a Live TV playlist; the playlist panel opens so a country or channel can be typed in its filter."""
+        self.playlist_panel.show()
+        self.filter.setFocus()
+        self.load_file(source)
+
     def toggle_fullscreen(self) -> None:
-        if self.video.isFullScreen():
-            self.video.setFullScreen(False)
-        elif self.art_page.isFullScreen():
-            self.art_page.setWindowFlags(Qt.WindowType.Widget)
-            self.art_page.showNormal()
-        elif self.player.hasVideo():
-            self.video.setFullScreen(True)
-        else:
-            self.art_page.setWindowFlags(Qt.WindowType.Window)
-            self.art_page.showFullScreen()
+        for page in (self.video_box, self.art_page):
+            if page.isFullScreen():
+                page.setWindowFlags(Qt.WindowType.Widget)
+                page.showNormal()
+                return
+        page = self.video_box if self.player.hasVideo() else self.art_page
+        page.setWindowFlags(Qt.WindowType.Window)
+        page.showFullScreen()
+
+    def change_zoom(self, step: int) -> None:
+        self.zoom = min(4.0, max(1.0, self.zoom + 0.25 * step))
+        self._place_video()
+        self.status.setText(f"Zoom: {self.zoom:.0%}")
+
+    def _place_video(self) -> None:
+        """The video is `zoom` times its box and centred, but the bottom of the picture, where subtitles are
+        drawn, stays in view: a full-height picture zooms from its bottom edge, a letterboxed one from its centre."""
+        w, h, z = self.video_box.width(), self.video_box.height(), self.zoom
+        vw, vh = w * z, h * z
+        y = (h - vh) / 2
+        size = self.video.videoSink().videoSize()
+        if z > 1:
+            picture = vh  # Stretch and Fill modes fill the widget's height
+            if self.video.aspectRatioMode() == Qt.AspectRatioMode.KeepAspectRatio and size.width() > 0:
+                picture = min(vh, vw * size.height() / size.width())
+            y = min(y, h - (vh + picture) / 2)
+        self.video.setGeometry(round((w - vw) / 2), round(y), round(vw), round(vh))
 
     # ----------------------------------------------------------------- lyrics
     def _show_lyrics(self, lines: list[tuple[int, str]]) -> None:
@@ -1044,20 +1149,41 @@ class PlayerWindow(QWidget):
         QMessageBox.information(self, "Media info", "<br>".join(lines))
 
     def _rebuild_track_menus(self) -> None:
-        for btn, tracks, active, setter, allow_off in (
-            (self.audio_btn, self.player.audioTracks(), self.player.activeAudioTrack(), self.player.setActiveAudioTrack, False),
-            (self.sub_btn, self.player.subtitleTracks(), self.player.activeSubtitleTrack(), self.player.setActiveSubtitleTrack, True),
+        audio = [(i, self._track_label(i, t)) for i, t in enumerate(self.player.audioTracks())]
+        for btn, options, active, setter in (
+            (self.audio_btn, audio, self.player.activeAudioTrack(), self.player.setActiveAudioTrack),
+            (self.sub_btn, self._sub_options(), self._sub_choice(), self._select_sub),
         ):
             menu = btn.menu()
             menu.clear()
-            options = ([(-1, "Off")] if allow_off else []) + [
-                (i, self._track_label(i, t)) for i, t in enumerate(tracks)
-            ]
-            for i, label in options:
-                action = QAction(label, menu, checkable=True, checked=i == active)
-                action.triggered.connect(lambda _=False, i=i, setter=setter: (setter(i), self._rebuild_track_menus()))
+            for choice, label in options:
+                action = QAction(label, menu, checkable=True, checked=choice == active)
+                action.triggered.connect(lambda _=False, c=choice, setter=setter: (setter(c), self._rebuild_track_menus()))
                 menu.addAction(action)
-            btn.setEnabled(bool(tracks))
+            btn.setEnabled(any(choice is not None for choice, _ in options))
+
+    def _sub_options(self) -> list[tuple[int | Path | None, str]]:
+        """Every subtitle choice: off, the video's own tracks, then the external files next to it."""
+        tracks = [(i, self._track_label(i, t)) for i, t in enumerate(self.player.subtitleTracks())]
+        return [(None, "Off"), *tracks, *((p, f"{p.name} (file)") for p in self.sub_files)]
+
+    def _sub_choice(self) -> int | Path | None:
+        track = self.player.activeSubtitleTrack()
+        return self.sub_file or (track if track >= 0 else None)
+
+    def _select_sub(self, choice: int | Path | None) -> None:
+        """Show an embedded track (index), an external file (Path) or nothing (None); only one at a time."""
+        path = choice if isinstance(choice, Path) else None
+        try:
+            self.subs = parse_subtitles(read_text(path)) if path else []
+        except OSError as exc:  # deleted or locked since the folder was read
+            self.status.setText(f"Cannot read {path.name}: {exc}")
+            path, self.subs = None, []
+        self.sub_file, self.sub_delay, self._sub_text = path, 0, None
+        self.player.setActiveSubtitleTrack(choice if isinstance(choice, int) else -1)
+        self.video.videoSink().setSubtitleText("")
+        self._render_subs(self.player.position())
+        self._rebuild_track_menus()
 
     @staticmethod
     def _track_label(index: int, meta: QMediaMetaData) -> str:
@@ -1069,10 +1195,9 @@ class PlayerWindow(QWidget):
             return
         pos -= self.sub_delay
         text = ""
-        if self.subs_on:
-            i = bisect.bisect_right(self.subs, pos, key=lambda cue: cue[0]) - 1
-            if i >= 0 and pos <= self.subs[i][1]:
-                text = self.subs[i][2]
+        i = bisect.bisect_right(self.subs, pos, key=lambda cue: cue[0]) - 1
+        if i >= 0 and pos <= self.subs[i][1]:
+            text = self.subs[i][2]
         if text != self._sub_text:
             self._sub_text = text
             self.video.videoSink().setSubtitleText(text)  # QVideoWidget draws it, fullscreen included
@@ -1086,16 +1211,14 @@ class PlayerWindow(QWidget):
         self._render_subs(self.player.position())
 
     def cycle_subtitles(self) -> None:
-        if self.subs:  # an external file wins over embedded tracks
-            self.subs_on = not self.subs_on
-            self.status.setText(f"Subtitles {'on' if self.subs_on else 'off'}")
-            self._render_subs(self.player.position())
-            return
-        count = len(self.player.subtitleTracks())
-        if count:
-            nxt = self.player.activeSubtitleTrack() + 1
-            self.player.setActiveSubtitleTrack(nxt if nxt < count else -1)
-            self._rebuild_track_menus()
+        """V: next of off, embedded tracks and external files."""
+        options = self._sub_options()
+        if len(options) > 1:
+            choices = [choice for choice, _ in options]
+            current = self._sub_choice()
+            choice, label = options[(choices.index(current) + 1) % len(options) if current in choices else 0]
+            self._select_sub(choice)
+            self.status.setText(f"Subtitles: {label}")
 
     def _in_background(self, work, done) -> None:
         def run() -> None:
@@ -1196,12 +1319,11 @@ class PlayerWindow(QWidget):
             return
         if path != self.current:
             return
-        first = result[0]  # the best ticked match plays; the rest sit next to the video for later
-        self.subs, self.subs_on, self._sub_text = parse_subtitles(read_text(first)), True, None
-        self.sub_delay = 0
+        first = result[0]  # the best ticked match plays; the rest are in the Subs menu
+        self.sub_files = subtitle_files(path)
+        self._select_sub(first)
         more = f" (+{len(result) - 1} more saved)" if len(result) > 1 else ""
-        self.status.setText(f"{self.title} | subtitles: {first.name}{more} (V toggles)")
-        self._render_subs(self.player.position())
+        self.status.setText(f"{self.title} | subtitles: {first.name}{more} (V switches)")
 
     # ----------------------------------------------------------- player events
     def _on_duration(self, duration: int) -> None:
@@ -1249,7 +1371,7 @@ class PlayerWindow(QWidget):
 
     def _update_view(self) -> None:
         video = self.player.hasVideo() and not self._error  # a stream can fail after its first frames
-        self.video.setVisible(video)
+        self.video_box.setVisible(video)
         self.art_page.setVisible(not video)
         if video:
             return
@@ -1278,16 +1400,21 @@ class PlayerWindow(QWidget):
             return self.handle_key(event)
         if event.type() == QEvent.Type.Resize and obj is self.art and not self.art.pixmap().isNull():
             self._update_view()  # rescale the cover to the new size
+        if event.type() == QEvent.Type.Resize and obj is self.video_box:
+            self._place_video()
         if event.type() == QEvent.Type.MouseButtonDblClick and isinstance(obj, QWidget) and any(
-            obj is w or w.isAncestorOf(obj) for w in (self.video, self.art_page)
+            obj is w or w.isAncestorOf(obj) for w in (self.video_box, self.art_page)
         ):
             self.toggle_fullscreen()
             return True
         # Not over the lyrics: there the wheel scrolls.
         if event.type() == QEvent.Type.Wheel and isinstance(obj, QWidget) and any(
-            obj is w or w.isAncestorOf(obj) for w in (self.video, self.art)
+            obj is w or w.isAncestorOf(obj) for w in (self.video_box, self.art)
         ):
-            self.volume.setValue(self.volume.value() + round(event.angleDelta().y() / 24))  # one notch (120) = 5
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier and obj is not self.art:
+                self.change_zoom(1 if event.angleDelta().y() > 0 else -1)
+            else:
+                self.volume.setValue(self.volume.value() + round(event.angleDelta().y() / 24))  # one notch (120) = 5
             return True
         return False
 
@@ -1327,6 +1454,9 @@ class PlayerWindow(QWidget):
             k.Key_H: self.shuffle_btn.toggle,
             k.Key_A: (lambda: self.audio_btn.showMenu()) if ctrl else self.cycle_aspect,
             k.Key_V: self.search_subtitles if ctrl else self.cycle_subtitles,
+            k.Key_Plus: lambda: self.change_zoom(1),
+            k.Key_Equal: lambda: self.change_zoom(1),  # + without Shift on most layouts
+            k.Key_Minus: lambda: self.change_zoom(-1),
             k.Key_Z: lambda: self.change_sub_delay(-250),
             k.Key_X: lambda: self.change_sub_delay(250),
             k.Key_I: self.show_info,
@@ -1353,7 +1483,7 @@ class PlayerWindow(QWidget):
         if self._taps is not None:
             self._show_lyrics(self.lyrics)
             self.status.setText("Sync cancelled")
-        elif self.video.isFullScreen() or self.art_page.isFullScreen():
+        elif self.video_box.isFullScreen() or self.art_page.isFullScreen():
             self.toggle_fullscreen()
         elif self.parent_hwnd:
             notify_parent_close(self.parent_hwnd)

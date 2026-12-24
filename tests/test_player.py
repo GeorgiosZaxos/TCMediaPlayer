@@ -219,15 +219,15 @@ def test_every_key_fullscreen_and_resize(app, tmp_path):
     assert win.audio.isMuted()
     for key in (k.Key_F, k.Key_Return, k.Key_Enter):
         press(key)
-        assert wait_until(win.video.isFullScreen), key
+        assert wait_until(win.video_box.isFullScreen), key
         win.resize(win.width() + 10, win.height())  # relayout must not drop fullscreen
         QTest.qWait(100)
-        assert win.video.isFullScreen(), key
+        assert win.video_box.isFullScreen(), key
         press(key)
-        assert wait_until(lambda: not win.video.isFullScreen()), key
+        assert wait_until(lambda: not win.video_box.isFullScreen()), key
     press(k.Key_F)
     press(k.Key_Escape)  # leaves fullscreen, does not close
-    assert wait_until(lambda: not win.video.isFullScreen()) and win.isVisible()
+    assert wait_until(lambda: not win.video_box.isFullScreen()) and win.isVisible()
     press(k.Key_N)
     assert win.current == second
     press(k.Key_PageUp)
@@ -474,6 +474,21 @@ def test_show_info_lists_metadata(app, tmp_path, monkeypatch):
     assert "FileFormat" in shown[0]
     win.close()
 
+def test_decode_text_codepages():
+    from tc_media_player.player_window import decode_text
+
+    for text, enc in (
+        ("\u039a\u03b1\u03bb\u03b7\u03bc\u03ad\u03c1\u03b1, \u03c4\u03b9 \u03ba\u03ac\u03bd\u03b5\u03b9\u03c2;", "cp1253"),
+        ("\u0386\u03bb\u03bb\u03bf \u03ad\u03bd\u03b1 \u03c0\u03c1\u03c9\u03af \u03c3\u03c4\u03b7\u03bd \u0391\u03b8\u03ae\u03bd\u03b1.", "iso-8859-7"),
+        ("\u041f\u0440\u0438\u0432\u0435\u0442, \u043a\u0430\u043a \u0434\u0435\u043b\u0430? \u0425\u043e\u0440\u043e\u0448\u043e.", "cp1251"),
+        ("Caf\u00e9, tr\u00e8s bien. O\u00f9 est la gare? \u00c7a va.", "cp1252"),  # short Latin: no wild guess
+        ("\u00bfQu\u00e9 tal, se\u00f1or? Ma\u00f1ana.", "cp1252"),
+        ("Gr\u00fc\u00dfe \u2013 \u201equoted\u201c\u2026", "utf-8-sig"),
+    ):
+        srt = f"1\n00:00:01,000 --> 00:00:02,000\n{text}\n"
+        assert decode_text(srt.encode(enc)) == srt, enc
+
+
 def test_parse_subtitles_srt_and_ass():
     srt = "1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hello</i>\r\nthere\r\n\r\n2\r\n00:01:00,000 --> 00:01:02,250\r\nBye\r\n"
     assert parse_subtitles(srt) == [(1500, 3000, "Hello\nthere"), (60_000, 62_250, "Bye")]
@@ -498,6 +513,20 @@ def test_external_subtitles_and_lyrics_search(app, tmp_path, monkeypatch, no_onl
     win.cycle_subtitles()
     win._on_position(2500)
     assert win.video.videoSink().subtitleText() == ""
+    # A second file appears (e.g. a download): every file is in the menu and V reaches it.
+    greek = "\u039a\u03b1\u03bb\u03b7\u03bc\u03ad\u03c1\u03b1, \u03c4\u03b9 \u03ba\u03ac\u03bd\u03b5\u03b9\u03c2;"
+    el = tmp_path / "Clip.el.srt"
+    el.write_bytes(f"1\n00:00:01,000 --> 00:00:02,000\n{greek}\n".encode("cp1253"))
+    win._on_extra_saved((clip, el))
+    labels = [a.text() for a in win.sub_btn.menu().actions()]
+    assert labels == ["Off", "Clip.el.srt (file)", "Clip.en.srt (file)"] and win.sub_btn.isEnabled()
+    assert [a.text() for a in win.sub_btn.menu().actions() if a.isChecked()] == ["Clip.el.srt (file)"]
+    win._on_position(1500)
+    assert win.video.videoSink().subtitleText() == greek  # cp1253 detected
+    win.cycle_subtitles()
+    assert win.sub_file == tmp_path / "Clip.en.srt"
+    win.cycle_subtitles()
+    assert win.sub_file is None and win.video.videoSink().subtitleText() == ""
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **kw: ("Queen - Bohemian Rhapsody", True))
     win.search_lyrics()
     assert no_online_lyrics[-1] == "Queen - Bohemian Rhapsody"
@@ -828,3 +857,53 @@ def test_missing_extras_and_folder_open(tmp_path):
     assert [p.name for p in files] == ["a.mp4", "b.mkv", "s1.mp3", "s2.flac"]
     videos, songs = missing_extras(files)
     assert [p.name for p in videos] == ["b.mkv"] and [p.name for p in songs] == ["s2.flac"]
+
+
+def test_zoom_keeps_picture_bottom_and_live_tv(app, monkeypatch):
+    from tc_media_player.player_window import FREE_TV
+
+    win = PlayerWindow()
+    win.video_box.show()
+    win.video_box.resize(400, 300)
+    win._place_video()
+    assert win.video.geometry().getRect() == (0, 0, 400, 300)
+    win.change_zoom(4)  # 200%: full-height picture (no video yet), so its bottom edge stays at the box bottom
+    assert win.zoom == 2.0 and win.video.geometry().getRect() == (-200, -300, 800, 600)
+    win.change_zoom(100)
+    assert win.zoom == 4.0
+    win.change_zoom(-100)
+    assert win.zoom == 1.0 and win.video.geometry().getRect() == (0, 0, 400, 300)
+    opened = []
+    monkeypatch.setattr(win, "load_file", opened.append)
+    monkeypatch.setattr("tc_media_player.player_window.QDesktopServices.openUrl", lambda url: opened.append(url))
+    sources = win.tv_sources_path
+    sources.unlink(missing_ok=True)
+
+    def menu_texts():
+        win._fill_tv_menu()
+        return [a.text() for a in win.tv_btn.menu().actions() if not a.isSeparator()]
+
+    from tc_media_player.player_window import LIVE_TV_DEFAULTS
+
+    assert len(menu_texts()) == len(LIVE_TV_DEFAULTS) + 1 and sources.is_file()  # defaults written on first use + "Edit sources…"
+    win.tv_btn.menu().actions()[0].trigger()
+    assert opened == [FREE_TV] and not win.playlist_panel.isHidden()
+    win.tv_btn.menu().actions()[-1].trigger()  # Edit sources…
+    assert opened[-1].toLocalFile() == str(sources).replace("\\", "/")
+    # The user's own list: Notepad's BOM, an entry without a url and a non-dict are skipped.
+    sources.write_text('[{"name": "Mine", "url": "C:/tv/my.m3u"}, {"name": "no url"}, 3]', encoding="utf-8-sig")
+    assert menu_texts() == ["Mine", "Edit sources…"]
+    sources.write_text("[{oops", encoding="utf-8")
+    assert menu_texts() == ["Edit sources…"] and "live_tv.json" in win.status.text()
+    sources.unlink()
+    win.close()
+
+
+def test_new_playlist_starts_with_first_filtered_entry(app, monkeypatch):
+    win = PlayerWindow()
+    played = []
+    monkeypatch.setattr(win, "_play", played.append)
+    win.filter.setText("greece")
+    win._set_playlist([("http://a/1", "Top Channel", {"group-title": "Albania"}), ("http://g/1", "ERT1", {"group-title": "Greece"})])
+    assert played == ["http://g/1"]
+    win.close()
