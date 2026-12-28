@@ -726,6 +726,17 @@ def test_quits_when_tc_host_window_is_gone(app, monkeypatch):
     win.close()
 
 
+def test_window_opens_wide_enough_for_the_button_row(app):
+    from PyQt6.QtWidgets import QToolBar
+
+    window = PlayerWindow()
+    needed = window.findChild(QToolBar).sizeHint().width() + 8
+    assert window.width() >= min(needed, window.screen().availableGeometry().width())
+    window.resize(needed, 600)
+    window.show()
+    assert wait_until(lambda: window.status.isVisible() and window.status.width() > 200)
+
+
 def test_delete_removes_file_sidecars_and_plays_next(app, tmp_path, monkeypatch):
     from PyQt6.QtWidgets import QMessageBox
 
@@ -907,3 +918,19 @@ def test_new_playlist_starts_with_first_filtered_entry(app, monkeypatch):
     win._set_playlist([("http://a/1", "Top Channel", {"group-title": "Albania"}), ("http://g/1", "ERT1", {"group-title": "Greece"})])
     assert played == ["http://g/1"]
     win.close()
+
+
+def test_stream_shows_loading_until_connected_also_on_channel_change(app):
+    from PyQt6.QtMultimedia import QMediaPlayer
+
+    window = PlayerWindow()
+    a, b = "http://127.0.0.1:9/a.m3u8", "http://127.0.0.1:9/b.m3u8"
+    window._set_playlist([(a, "Channel A", {}), (b, "Channel B", {})], start=a)
+    assert window.status.text() == f"Loading Channel A: {a}"
+    window._on_media_status(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert window.status.text() == "Channel A"
+    window.play_next()
+    window._update_view()  # what hasVideoChanged/metaDataChanged trigger on the switch
+    assert "Loading Channel B" in window.art.text() and b in window.art.text()
+    window._on_media_status(QMediaPlayer.MediaStatus.BufferedMedia)
+    assert window.status.text() == "Channel B"

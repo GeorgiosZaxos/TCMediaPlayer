@@ -55,6 +55,13 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   yourself with T
 - Found lyrics are saved as `.lrc` and in the song's tags. Automatically, only timed lyrics replace plain ones; a
   manual search (Y) asks before overwriting. A replaced `.lrc` is kept as `.lrc.bak`; replaced tags are not
+- Identify a song (W): listens to 90 seconds, matches four sung lines with the lyrics on stixoi.info (Greek)
+  or LRCLIB and renames the file to
+  `01 - Artist - Title.mp3`, with tags. Without a clear match nothing changes; with several you choose from a
+  ranked list. Needs a full ffmpeg (with the whisper
+  filter) on the PATH and a [Whisper model](https://huggingface.co/ggerganov/whisper.cpp). Only text is sent, never audio.
+  For songs that are not Greek, put a free [Genius](https://genius.com/api-clients) access token in
+  `%APPDATA%\TCMediaPlayer\genius_token.txt`
 
 Button icons: [Lucide](https://lucide.dev) (ISC license).
 
@@ -81,6 +88,7 @@ Not included: equalizer and audio filters (Qt Multimedia has no API for them), A
 | V / Ctrl+V | Next subtitles: off, embedded tracks, files / download subtitles |
 | Z / X | Show external subtitles 0.25 s earlier / later (resets with each file) |
 | Y | Search lyrics (asks before overwriting saved ones) |
+| W / Ctrl+Z | Identify the song and rename the file / undo it |
 | T | Sync plain lyrics: restarts the song, then press T as each line starts (← to redo, Esc cancels) |
 | L / H / Ctrl+L | Loop mode / shuffle / playlist panel |
 | I | Media info |

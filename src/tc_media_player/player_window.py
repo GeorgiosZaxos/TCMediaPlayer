@@ -9,6 +9,7 @@ import html
 import json
 import random
 import re
+import shutil
 import threading
 import unicodedata
 from datetime import datetime
@@ -52,6 +53,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tc_media_player import identify
 from tc_media_player import APP_NAME, MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS, VIDEO_EXTENSIONS
 from tc_media_player.epg import GuideWindow, m3u_epg_urls
 from tc_media_player.icons import icon
@@ -420,6 +422,9 @@ class PlayerWindow(QWidget):
         self.current: Path | str | None = None  # str: a URL
         self.title = ""
         self._error = ""  # playback failure, shown on the media area until the next entry
+        self._loading = False  # a stream is connecting: "Loading <channel>" stays up until it loads
+        self._identifying = False
+        self._identified: tuple[Path, Path, dict[str, list[str]]] | None = None  # (new path, old path, old tags)
         self.playlist: list[Path | str] = []
         self._list_reply: QNetworkReply | None = None
         self.epg_urls: list[str] = []  # XMLTV guide files named by the open M3U list
@@ -438,7 +443,6 @@ class PlayerWindow(QWidget):
         self.net = QNetworkAccessManager(self)
 
         self.setWindowTitle(APP_NAME)
-        self.resize(960, 600)
         self.setAcceptDrops(True)
         self.setStyleSheet(
             "#artPage, QLabel#art, QTextBrowser#lyrics { background: #111; color: #ddd; border: none; }"
@@ -544,6 +548,7 @@ class PlayerWindow(QWidget):
             self.sub_btn,
             self._button("download", "Get subs", "Download subtitles (Ctrl+V)", self.search_subtitles),
             self._button("mic-vocal", "Lyrics", "Search lyrics (Y)", self.search_lyrics),
+            self._button("search", "Identify", "Find this song's artist and title, and rename the file (W)", self.identify_song),
             self._button("timer", "Sync", "Sync plain lyrics: press as each line starts (T)", self.sync_lyrics),
             self._button("camera", "Snapshot", "Save frame as PNG (Ctrl+S)", self.snapshot),
             self._button("info", "Info", "Media info (I)", self.show_info),
@@ -556,7 +561,11 @@ class PlayerWindow(QWidget):
             self._button("folder-open", "Open", "Open file (Ctrl+O)", self.open_dialog),
         ):
             controls.addWidget(w)
-        controls.addWidget(self.status)
+        # The toolbar gives a label that ignores its text no width, so a box takes the free space for it.
+        status_box = QWidget(minimumWidth=250)
+        status_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        QHBoxLayout(status_box).addWidget(self.status)
+        controls.addWidget(status_box)
         controls.addWidget(self.mute_btn)
         controls.addWidget(self.volume)
 
@@ -570,6 +579,8 @@ class PlayerWindow(QWidget):
         layout.addWidget(splitter, 1)
         layout.addLayout(seek_row)
         layout.addWidget(controls)
+        # Wide enough for every button and the status text: what has no room hides in the » menu.
+        self.resize(min(controls.sizeHint().width() + 8, self.screen().availableGeometry().width()), 600)
 
         self.player.durationChanged.connect(self._on_duration)
         self.player.positionChanged.connect(self._on_position)
@@ -729,7 +740,7 @@ class PlayerWindow(QWidget):
         self._scan_id += 1  # stops a folder scan still running
         self.player.stop()
         self.player.setSource(QUrl())
-        self.current, self.title, self._error = None, "", ""
+        self.current, self.title, self._error, self._loading = None, "", "", False
         self.playlist, self.epg_urls, self.subs, self.sub_files, self.sub_file = [], [], [], [], None
         self.playlist_view.clear()
         self.video.videoSink().setSubtitleText("")
@@ -759,11 +770,16 @@ class PlayerWindow(QWidget):
         self.file_label.setText(target.name if isinstance(target, Path) else str(target))
         self.file_label.setToolTip(str(target))
         self._pending_resume, self.subs, self._sub_text, self._error = 0, [], None, ""
+        self._loading = False
         self.sub_files, self.sub_file = [], None
         self.sub_delay = 0
         self.video.videoSink().setSubtitleText("")
         if isinstance(target, str):
             self._show_lyrics([])
+            # A stream can take seconds to connect: say what is loading until it loads, also on a channel change.
+            self._loading = True
+            self.status.setText(f"Loading {self.title}: {target}")
+            self._update_view()
             self.player.setSource(QUrl(target))
             self.player.play()
             return
@@ -996,6 +1012,99 @@ class PlayerWindow(QWidget):
             self._use_lyrics(self.local, "\n".join(
                 f"[{ms // 60000:02d}:{ms % 60000 / 1000:06.3f}]{text}" for ms, (_, text) in zip(self._taps, self.lyrics)
             ))
+
+    def identify_song(self) -> None:
+        """Listen to some lines of this song, match them with lyrics found online and rename the file."""
+        path, duration = self.local, self.player.duration() / 1000
+        if path is None or self._identifying:
+            return
+        if self.player.hasVideo() or not 0 < duration <= identify.LONGEST:
+            self.status.setText("Only single songs can be identified (audio files up to 15 minutes)")
+            return
+        ffmpeg = shutil.which("ffmpeg.exe")
+        if not ffmpeg:
+            self.status.setText("Identifying needs a full ffmpeg build on the Windows PATH")
+            return
+        model = str(self.settings.value("whisper_model", ""))
+        if not Path(model).is_file():
+            model, _ = QFileDialog.getOpenFileName(self, "Whisper model file", "", "Whisper model (ggml-*.bin)")
+            if not model:
+                return
+        if not model.isascii():
+            self.status.setText("Whisper cannot open a model whose folder or file name has non-English letters")
+            return
+        self.settings.setValue("whisper_model", model)
+        token_file = Path(self.settings.fileName()).with_name("genius_token.txt")  # optional, for songs that are not Greek
+        token = read_text(token_file).strip().lstrip("\ufeff") if token_file.is_file() else ""
+        self._identifying = True
+        self.status.setText(f"Identifying {path.name}…")
+        self._in_background(lambda: identify.matches(path.stem, identify.listen(path, duration, ffmpeg, model), token),
+                            lambda result: self._on_identified(path, result))
+
+    def _on_identified(self, path: Path, result) -> None:
+        self._identifying = False
+        if isinstance(result, Exception):
+            self.status.setText(f"Could not identify {path.name}: {result}")
+        elif not result:
+            self.status.setText(f"Not identified, so nothing was changed: {path.name}")
+        else:
+            row = 0
+            if len(result) > 1:
+                names = [f"{i}. {' - '.join(filter(None, m[1:]))}  ({m[0]:.0%})" for i, m in enumerate(result, 1)]
+                name, ok = QInputDialog.getItem(self, "Identify song", f"Several matches for {path.name}\n(the likeliest is first):",
+                                                names, 0, False)
+                if not ok:
+                    self.status.setText(f"Nothing was changed: {path.name}")
+                    return
+                row = names.index(name)
+            _, artist, title = result[row]
+            self._rename_song(path, identify.song_path(path, artist, title), {"artist": [artist] if artist else [], "title": [title]})
+
+    def undo_identify(self) -> None:
+        if self._identified is None:
+            self.status.setText("No identified song to undo")
+            return
+        new, old, tags = self._identified
+        self._rename_song(new, old, tags)
+
+    def _rename_song(self, path: Path, target: Path, names: dict[str, list[str]]) -> None:
+        """Rename a song with its lyrics files and set its tags; never replaces another file."""
+        if target != path and target.exists() and not target.samefile(path):  # samefile: only upper/lower case differs
+            self.status.setText(f"Not renamed: {target.name} already exists")
+            return
+        playing, position = path == self.current, self.player.position()
+        if playing:
+            self.player.stop()
+            self.player.setSource(QUrl())  # release the file handle before renaming
+            QApplication.processEvents()
+        sidecars = [p for p in path.parent.glob(f"{glob.escape(path.stem)}.*") if p != path and p.suffix.lower() in SIDECAR_SUFFIXES]
+        problem, old = "", None
+        try:
+            path.rename(target)
+            for f in sidecars:
+                new = target.with_name(target.stem + f.name[len(path.stem):])
+                if not new.exists():
+                    f.rename(new)
+        except OSError as e:
+            problem = f"; {e.strerror}"
+        if not target.exists():
+            target = path
+        else:
+            try:
+                old = identify.write_names(target, names)
+            except Exception as e:  # mutagen raises many error types; the new name is still useful
+                problem += f"; tags not written ({e})"
+            undone = self._identified is not None and self._identified[:2] == (path, target)
+            self._identified = None if undone else (target, path, old or {})
+        if path in self.playlist:
+            row = self.playlist.index(path)
+            self.playlist[row] = target
+            self.playlist_view.item(row).setText(target.name)
+        if playing:
+            self.current = None  # the old name must not get a saved position
+            self._play(target)
+            self._pending_resume = position
+        self.status.setText((f"Now named {target.name}" if target != path else f"Name unchanged: {path.name}") + problem)
 
     def _song_names(self, path: Path) -> tuple[str, str]:
         meta = self.player.metaData()
@@ -1346,6 +1455,10 @@ class PlayerWindow(QWidget):
         self.play_btn.setText("Pause" if playing else "Play")
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
+        if self._loading and status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            self._loading = False
+            self.status.setText(self.title)  # stream connected: drop the "Loading ..." line
+            self._update_view()
         if status == QMediaPlayer.MediaStatus.EndOfMedia and self._taps is not None:
             self.status.setText(f"Song ended with {len(self.lyrics) - len(self._taps)} lines left (Left: go back, Esc: cancel)")
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
@@ -1370,10 +1483,14 @@ class PlayerWindow(QWidget):
         self._update_view()
 
     def _update_view(self) -> None:
-        video = self.player.hasVideo() and not self._error  # a stream can fail after its first frames
+        # a stream can fail after its first frames; while loading, the old channel's last frame must not show
+        video = self.player.hasVideo() and not self._error and not self._loading
         self.video_box.setVisible(video)
         self.art_page.setVisible(not video)
         if video:
+            return
+        if self._loading and not self._error:
+            self.art.setText(f"<h2>Loading {html.escape(self.title)}…</h2><p>{html.escape(str(self.current))}</p>")
             return
         meta = self.player.metaData()
         cover = meta.value(QMediaMetaData.Key.CoverArtImage) or meta.value(QMediaMetaData.Key.ThumbnailImage)
@@ -1457,10 +1574,11 @@ class PlayerWindow(QWidget):
             k.Key_Plus: lambda: self.change_zoom(1),
             k.Key_Equal: lambda: self.change_zoom(1),  # + without Shift on most layouts
             k.Key_Minus: lambda: self.change_zoom(-1),
-            k.Key_Z: lambda: self.change_sub_delay(-250),
+            k.Key_Z: self.undo_identify if ctrl else lambda: self.change_sub_delay(-250),
             k.Key_X: lambda: self.change_sub_delay(250),
             k.Key_I: self.show_info,
             k.Key_Y: self.search_lyrics,
+            k.Key_W: self.identify_song,
             k.Key_T: lambda: event.isAutoRepeat() or self.sync_lyrics(),  # a held key is one tap
             k.Key_O: self.open_dialog if ctrl else None,
             k.Key_U: self.open_url if ctrl else None,
