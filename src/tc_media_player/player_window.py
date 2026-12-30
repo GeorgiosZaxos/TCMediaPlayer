@@ -61,6 +61,8 @@ from tc_media_player.win32_embed import embed_widget_into_hwnd, is_valid_hwnd, n
 
 SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0)
 LOOP_MODES = ("Loop: off", "Loop: one", "Loop: all")
+# The song page is a stage: the line being sung is lit, lines to come wait in half light, sung lines fade.
+STAGE, LIT, AHEAD, SUNG, NOW, ERROR = "#1B1622", "#EEE7F3", "#9A8FA6", "#5E5468", "#F2B640", "#FF7A6B"
 ASPECT_MODES = (
     Qt.AspectRatioMode.KeepAspectRatio,
     Qt.AspectRatioMode.KeepAspectRatioByExpanding,
@@ -450,8 +452,13 @@ class PlayerWindow(QWidget):
         self.setWindowTitle(APP_NAME)
         self.setAcceptDrops(True)
         self.setStyleSheet(
-            "#artPage, QLabel#art, QTextBrowser#lyrics { background: #111; color: #ddd; border: none; }"
+            f"#artPage, QLabel#art, QTextBrowser#lyrics {{ background: {STAGE}; color: {LIT}; border: none; }}"
+            " QTextBrowser#lyrics { font-size: 13pt; }"
             " #videoBox { background: black; }"
+            # The played part of the seek and volume bars is lit like the line being sung.
+            " QSlider::groove:horizontal { height: 4px; background: palette(mid); border-radius: 2px; }"
+            f" QSlider::sub-page:horizontal {{ background: {NOW}; border-radius: 2px; }}"
+            f" QSlider::handle:horizontal {{ width: 12px; margin: -4px 0; border-radius: 6px; background: {NOW}; }}"
         )
 
         self.audio = QAudioOutput(self)
@@ -549,6 +556,7 @@ class PlayerWindow(QWidget):
             self.loop_btn,
             self.shuffle_btn,
             self.speed,
+            None,  # a separator between groups: playback | subtitles and lyrics | file | view | sources
             self.audio_btn,
             self.sub_btn,
             self._button("download", "Get subs", "Download subtitles (Ctrl+V)", self.search_subtitles),
@@ -556,17 +564,20 @@ class PlayerWindow(QWidget):
             self._button("search", "Identify", "Find this song's artist and title, and rename the file (W)", self.identify_song),
             self._button("type", "Transcribe", "Listen to the whole song: time its lyrics, or write down its words", self.transcribe_song),
             self._button("timer", "Sync", "Sync plain lyrics: press as each line starts (T)", self.sync_lyrics),
+            None,
             self._button("camera", "Snapshot", "Save frame as PNG (Ctrl+S)", self.snapshot),
             self._button("info", "Info", "Media info (I)", self.show_info),
             self._button("trash-2", "Delete", "Delete file and its subtitles/lyrics (Delete)", self.delete_current),
+            None,
             self._button("list-music", "Playlist", "Playlist (Ctrl+L)", self.toggle_playlist),
             self._button("maximize", "Full", "Fullscreen (F / Enter / double-click)", self.toggle_fullscreen),
             self._button("zoom-in", "Zoom in", "Zoom the video in (+ / Ctrl+wheel)", lambda: self.change_zoom(1)),
             self._button("zoom-out", "Zoom out", "Zoom the video out (-)", lambda: self.change_zoom(-1)),
+            None,
             self.tv_btn,
             self._button("folder-open", "Open", "Open file (Ctrl+O)", self.open_dialog),
         ):
-            controls.addWidget(w)
+            controls.addSeparator() if w is None else controls.addWidget(w)
         # The toolbar gives a label that ignores its text no width, so a box takes the free space for it.
         status_box = QWidget(minimumWidth=250)
         status_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -972,7 +983,7 @@ class PlayerWindow(QWidget):
         self.lyrics, self._lyric_index, self._taps = lines, None, None
         self.lyrics_view.setVisible(bool(lines))
         if lines and lines[0][0] < 0:
-            self.lyrics_view.setHtml("<div align=center>" + "<br>".join(html.escape(t) for _, t in lines) + "</div>")
+            self.lyrics_view.setHtml(f"<div align=center style='color:{AHEAD}'>" + "<br>".join(html.escape(t) for _, t in lines) + "</div>")
         else:
             self._render_lyrics(self.player.position())
 
@@ -991,7 +1002,10 @@ class PlayerWindow(QWidget):
         rows = []
         for j in range(max(0, i - 4), min(len(self.lyrics), i + 6)):
             text = html.escape(self.lyrics[j][1]) or "&nbsp;"
-            rows.append(f"<p style='font-size:18pt; color:#fff'><b>{text}</b></p>" if j == i else f"<p style='color:#888'>{text}</p>")
+            if j == i:
+                rows.append(f"<p style='font-size:22pt; font-weight:600; color:{NOW}'>{text}</p>")
+            else:
+                rows.append(f"<p style='color:{SUNG if j < i else AHEAD}'>{text}</p>")
         self.lyrics_view.setHtml("<div align=center>" + "".join(rows) + "</div>")
 
     def sync_lyrics(self) -> None:
@@ -1153,7 +1167,7 @@ class PlayerWindow(QWidget):
         return artist.strip(), title.strip()
 
     def _lyrics_message(self, text: str) -> None:
-        self.lyrics_view.setHtml(f"<div align=center style='color:#888'>{html.escape(text)}</div>")
+        self.lyrics_view.setHtml(f"<div align=center style='color:{AHEAD}'>{html.escape(text)}</div>")
         self.lyrics_view.show()
 
     def search_lyrics(self) -> None:
@@ -1535,7 +1549,7 @@ class PlayerWindow(QWidget):
         if self._error:
             hint = "Press N for the next entry." if len(self.playlist) > 1 else ""
             self.art.setText(
-                f"<h2>{html.escape(self.title)}</h2><p style='color:#f66'>{html.escape(self._error)}</p><p>{hint}</p>"
+                f"<h2>{html.escape(self.title)}</h2><p style='color:{ERROR}'>{html.escape(self._error)}</p><p>{hint}</p>"
             )
         elif isinstance(cover, QImage) and not cover.isNull():
             pix = QPixmap.fromImage(cover)
@@ -1544,7 +1558,10 @@ class PlayerWindow(QWidget):
             title = meta.stringValue(QMediaMetaData.Key.Title) or (self.local.stem if self.local else self.title)
             artist = meta.stringValue(QMediaMetaData.Key.ContributingArtist) or meta.stringValue(QMediaMetaData.Key.AlbumArtist)
             album = meta.stringValue(QMediaMetaData.Key.AlbumTitle)
-            self.art.setText(f"<h2>{title}</h2><p>{artist}</p><p><i>{album}</i></p>")
+            self.art.setText(
+                f"<p style='font-size:20pt; font-weight:600'>{title}</p><p style='color:{AHEAD}'>{artist}</p>"
+                f"<p style='color:{SUNG}'><i>{album}</i></p>"
+            )
 
     # --------------------------------------------------------------- keyboard
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
