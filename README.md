@@ -53,6 +53,10 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   [LRCLIB](https://lrclib.net), then [stixoi.info](https://stixoi.info) for Greek titles (untimed)
 - Timed lyrics follow the song; plain ones are upgraded when LRCLIB has a matching timed version, or sync them
   yourself with T
+- Transcribe button: listens to the whole song with Whisper (the model chosen for W; about a minute for a
+  3-minute song on a fast CPU) and saves everything it hears as timed lyrics. When the song has lyrics (find them
+  first with Y if needed), each line heard is written as the lyric line it matches, choruses repeats included;
+  what matches no line keeps Whisper's words. Asks before replacing saved lyrics
 - Found lyrics are saved as `.lrc` and in the song's tags. Automatically, only timed lyrics replace plain ones; a
   manual search (Y) asks before overwriting. A replaced `.lrc` is kept as `.lrc.bak`; replaced tags are not
 - Identify a song (W): listens to 90 seconds, matches four sung lines with the lyrics on stixoi.info (Greek)

@@ -44,18 +44,80 @@ def heard(line: str) -> str:
     return "" if re.search(r"authorwave|^υπότιτλοι|^\W*μουσική\W*$", text, re.I) else text
 
 
-def listen(path: Path, duration: float, ffmpeg: str, model: str) -> list[str]:
-    """The different lines sung in the middle of the song."""
-    start = max(0.0, (duration - SAMPLE) / 2)
-    whisper = f"whisper=model={_escape(model.replace(chr(92), '/'))}:language=auto:queue=30:"
+def transcribe(path: Path, ffmpeg: str, model: str, start: float = 0.0, length: float = LONGEST,
+               language: str = "auto") -> list[tuple[int, int, str, str]]:
+    """What Whisper hears from `start` for `length` seconds: (start ms, end ms, words, language) in the file's time.
+
+    With language "auto", only the lines in the language most heard: in music Whisper invents lines in others."""
+    whisper = f"whisper=model={_escape(model.replace(chr(92), '/'))}:language={language}:queue=30:"
     run = subprocess.run(
-        [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-ss", f"{start:.3f}", "-t", f"{SAMPLE}", "-i", str(path),
+        [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-ss", f"{start:.3f}", "-t", f"{length}", "-i", str(path),
          "-map", "0:a:0", "-af", rf"aresample=16000,{whisper}destination=pipe\\:2:format=json", "-f", "null", "-"],
-        stderr=subprocess.PIPE, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        stderr=subprocess.PIPE, timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     output = run.stderr.decode("utf-8", "replace")
     if run.returncode:
         raise RuntimeError("listening failed: " + (output.strip().splitlines() or ["no message"])[-1])
-    return list(dict.fromkeys(filter(None, map(heard, output.splitlines()))))
+    offset = round(start * 1000)
+    found = [(offset + seg["start"], offset + seg["end"], text, seg.get("language", "")) for line in output.splitlines()
+             if (text := heard(line)) and (seg := json.loads(line))]
+    main = Counter(lang for *_, lang in found).most_common(1)[0][0] if found else ""
+    return [seg for seg in found if seg[3] == main]
+
+
+def transcribe_song(path: Path, ffmpeg: str, model: str, duration: float) -> list[tuple[int, int, str]]:
+    """The whole song. Whisper sometimes returns nothing for a stretch it did hear, so a silent stretch of more than
+    10 s after the first line is listened to again on its own."""
+    segments = transcribe(path, ffmpeg, model)
+    if not segments:
+        return []
+    language = segments[0][3]
+    starts = [begin for begin, *_ in segments[1:]] + [round(duration * 1000)]
+    for (_, gap_start, *_), gap_end in zip(list(segments), starts):
+        if gap_end - gap_start > 10000:
+            segments += [seg for seg in transcribe(path, ffmpeg, model, max(0.0, gap_start / 1000 - 1),
+                                                   (gap_end - gap_start) / 1000 + 2, language) if gap_start <= seg[0] < gap_end]
+    return [seg[:3] for seg in sorted(segments)]
+
+
+def guided(segments: list[tuple[int, int, str]], lyrics: list[str]) -> list[tuple[int, str]]:
+    """Timed lines from what Whisper heard, written as the lyric lines they match (repeats too); what matches
+    no lyric line stays as heard."""
+    lines = list({plain(line): line for line in lyrics if plain(line)}.items())
+    timeline = [(s + (e - s) * k // len(words), w, n) for n, (s, e, text) in enumerate(segments)
+                for words in [plain(text).split()] for k, w in enumerate(words)]
+    words = [w for _, w, _ in timeline]
+    out: list[tuple[int, str]] = []
+    covered = [0] * len(segments)  # words of each segment that are in a lyric line
+
+    def best_at(j: int) -> tuple[float, str, int] | None:
+        """The lyric line that fits best from word j on: (fit, line, end word)."""
+        best = None
+        for wanted, line in lines:
+            n = len(wanted.split())
+            for end in range(j + max(1, n - 1), min(len(words), j + n + 1) + 1):  # Whisper may join or split a word
+                match = SequenceMatcher(None, wanted, " ".join(words[j:end]), autojunk=False)
+                if match.quick_ratio() >= 0.7 and (fit := match.ratio()) >= max(0.7, best[0] if best else 0):  # below: misheard
+                    best = (fit, line, end)
+        return best
+
+    j = 0
+    while j < len(words):
+        best = best_at(j)
+        if best is None or (later := best_at(j + 1)) and later[0] > best[0]:  # a stray word before the line
+            j += 1
+            continue
+        out.append((timeline[j][0], best[1]))
+        for k in range(j, best[2]):
+            covered[timeline[k][2]] += 1
+        j = best[2]
+    out += [(s, text) for n, (s, _, text) in enumerate(segments) if covered[n] < len(plain(text).split()) / 2]
+    return sorted(out)
+
+
+def listen(path: Path, duration: float, ffmpeg: str, model: str) -> list[str]:
+    """The different lines sung in the middle of the song."""
+    segments = transcribe(path, ffmpeg, model, max(0.0, (duration - SAMPLE) / 2), SAMPLE)
+    return list(dict.fromkeys(text for _, _, text, _ in segments))
 
 
 def plain(text: str) -> str:

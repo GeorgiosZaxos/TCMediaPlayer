@@ -1,6 +1,7 @@
 """Finding a song from its words, and renaming its file. LRCLIB and Whisper are replaced; nothing goes online."""
 
 import json
+from pathlib import Path
 
 import pytest
 from PyQt6.QtWidgets import QInputDialog
@@ -144,3 +145,42 @@ def test_write_names_returns_the_old_tags(tmp_path):
     assert old == {"artist": [], "title": ["old"]} and str(ID3(path)["TPE1"]) == "Α"
     identify.write_names(path, old)
     assert "TPE1" not in ID3(path) and str(ID3(path)["TIT2"]) == "old"
+
+
+def test_transcribe_writes_down_what_is_heard(app, tmp_path, monkeypatch, no_online_lyrics):
+    song = write_wav(tmp_path / "a.wav", seconds=10)
+    monkeypatch.setattr(PlayerWindow, "_whisper", lambda self, action: ("ffmpeg", "model"))
+    monkeypatch.setattr(identify, "transcribe_song", lambda *a: [(1500, 4000, "hello darkness my old friend"), (4000, 6000, "again")])
+    win = PlayerWindow()
+    win.audio.setMuted(True)
+    win.load_file(song)
+    assert wait_until(lambda: win.player.duration() > 0)
+    win.transcribe_song()
+    assert wait_until(lambda: win.lyrics == [(1500, "hello darkness my old friend"), (4000, "again")])
+    assert (tmp_path / "a.lrc").read_text(encoding="utf-8") == "[00:01.500]hello darkness my old friend\n[00:04.000]again"
+    win.close()
+
+
+def test_guided_writes_heard_lines_as_lyrics_and_keeps_the_rest():
+    lyrics = ["Hello darkness, my old friend", "", "I've come to talk with you again"]
+    segments = [(1000, 5000, "hello darkness my old fiend i've come to talk with you again"),  # two lines in one
+                (6000, 8000, "something not in the lyrics at all"), (9000, 11000, "Hello darkness my old friend")]  # a repeat
+    assert identify.guided(segments, lyrics) == [
+        (1000, "Hello darkness, my old friend"), (2538, "I've come to talk with you again"),
+        (6000, "something not in the lyrics at all"), (9000, "Hello darkness, my old friend")]
+    assert identify.guided(segments[1:2], []) == [(6000, "something not in the lyrics at all")]
+
+
+def test_transcribe_song_drops_other_languages_and_listens_again_to_silent_stretches(monkeypatch):
+    runs = []
+
+    def fake(path, ffmpeg, model, start=0.0, length=identify.LONGEST, language="auto"):
+        runs.append((start, language))
+        if language == "auto":  # first pass: one line, then nothing for 40 s (the Russian line was filtered already)
+            return [(30000, 34000, "Πες μου λοιπόν", "el")]
+        return [(60000, 64000, "που σε ρωτάω", "el"), (20000, 21000, "before the gap", "el")]
+
+    monkeypatch.setattr(identify, "transcribe", fake)
+    assert identify.transcribe_song(Path("x.mp3"), "ffmpeg", "model", 80) == [
+        (30000, 34000, "Πες μου λοιπόν"), (60000, 64000, "που σε ρωτάω")]
+    assert runs == [(0.0, "auto"), (33.0, "el")]

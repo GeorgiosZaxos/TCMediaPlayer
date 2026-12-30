@@ -327,6 +327,10 @@ def save_tag_lyrics(path: Path, text: str, overwrite: bool = False) -> bool:
     return True
 
 
+def to_lrc(times: list[int], lines: list[str]) -> str:
+    return "\n".join(f"[{ms // 60000:02d}:{ms % 60000 / 1000:06.3f}]{text}" for ms, text in zip(times, lines))
+
+
 def parse_lyrics(text: str) -> list[tuple[int, str]]:
     """LRC as sorted `(ms, line)`; text without timestamps as `(-1, line)` rows."""
     synced, plain = [], []
@@ -424,6 +428,7 @@ class PlayerWindow(QWidget):
         self._error = ""  # playback failure, shown on the media area until the next entry
         self._loading = False  # a stream is connecting: "Loading <channel>" stays up until it loads
         self._identifying = False
+        self._syncing: set[Path] = set()  # songs Whisper is timing the lyrics of
         self._identified: tuple[Path, Path, dict[str, list[str]]] | None = None  # (new path, old path, old tags)
         self.playlist: list[Path | str] = []
         self._list_reply: QNetworkReply | None = None
@@ -549,6 +554,7 @@ class PlayerWindow(QWidget):
             self._button("download", "Get subs", "Download subtitles (Ctrl+V)", self.search_subtitles),
             self._button("mic-vocal", "Lyrics", "Search lyrics (Y)", self.search_lyrics),
             self._button("search", "Identify", "Find this song's artist and title, and rename the file (W)", self.identify_song),
+            self._button("type", "Transcribe", "Listen to the whole song: time its lyrics, or write down its words", self.transcribe_song),
             self._button("timer", "Sync", "Sync plain lyrics: press as each line starts (T)", self.sync_lyrics),
             self._button("camera", "Snapshot", "Save frame as PNG (Ctrl+S)", self.snapshot),
             self._button("info", "Info", "Media info (I)", self.show_info),
@@ -1009,9 +1015,51 @@ class PlayerWindow(QWidget):
         self._render_lyrics(pos)
         if len(self._taps) == len(self.lyrics):
             self.status.setText("Lyrics synced and saved")
-            self._use_lyrics(self.local, "\n".join(
-                f"[{ms // 60000:02d}:{ms % 60000 / 1000:06.3f}]{text}" for ms, (_, text) in zip(self._taps, self.lyrics)
-            ))
+            self._use_lyrics(self.local, to_lrc(self._taps, [text for _, text in self.lyrics]))
+
+    def _whisper(self, action: str) -> tuple[str, str] | None:
+        """ffmpeg and the Whisper model (asked for once), or None with the reason in the status line."""
+        ffmpeg = shutil.which("ffmpeg.exe")
+        if not ffmpeg:
+            self.status.setText(f"{action} needs a full ffmpeg build on the Windows PATH")
+            return None
+        model = str(self.settings.value("whisper_model", ""))
+        if not Path(model).is_file():
+            model, _ = QFileDialog.getOpenFileName(self, "Whisper model file", "", "Whisper model (ggml-*.bin)")
+            if not model:
+                return None
+        if not model.isascii():
+            self.status.setText("Whisper cannot open a model whose folder or file name has non-English letters")
+            return None
+        self.settings.setValue("whisper_model", model)
+        return ffmpeg, model
+
+    def transcribe_song(self) -> None:
+        """Listen to the whole song and save everything heard as timed lyrics, written as the matching lines of the
+        lyrics it has (if any); saved lyrics are replaced after asking."""
+        path, duration = self.local, self.player.duration() / 1000
+        if path is None or path in self._syncing:
+            return
+        if self.player.hasVideo() or not 0 < duration <= identify.LONGEST:
+            self.status.setText("Only single songs can be transcribed (audio files up to 15 minutes)")
+            return
+        if (tools := self._whisper("Transcribing")) is None:
+            return
+        lyrics = [text for _, text in self.lyrics]
+        self._syncing.add(path)
+        self.status.setText(f"Transcribing {path.name} (about {max(1, round(duration / 180))} min)…")
+        self._in_background(lambda: identify.guided(identify.transcribe_song(path, *tools, duration), lyrics),
+                            lambda result: self._on_transcribed(path, result))
+
+    def _on_transcribed(self, path: Path, lines) -> None:
+        self._syncing.discard(path)
+        if isinstance(lines, Exception):
+            self.status.setText(f"Could not transcribe {path.name}: {lines}")
+        elif not lines:
+            self.status.setText(f"No words were heard in {path.name}; nothing was changed")
+        elif path == self.current and self._taps is None:
+            self._use_lyrics(path, to_lrc([ms for ms, _ in lines], [text for _, text in lines]), manual=True)
+            self.status.setText(f"Lyrics written down from the song: {path.name}")
 
     def identify_song(self) -> None:
         """Listen to some lines of this song, match them with lyrics found online and rename the file."""
@@ -1021,19 +1069,9 @@ class PlayerWindow(QWidget):
         if self.player.hasVideo() or not 0 < duration <= identify.LONGEST:
             self.status.setText("Only single songs can be identified (audio files up to 15 minutes)")
             return
-        ffmpeg = shutil.which("ffmpeg.exe")
-        if not ffmpeg:
-            self.status.setText("Identifying needs a full ffmpeg build on the Windows PATH")
+        if (tools := self._whisper("Identifying")) is None:
             return
-        model = str(self.settings.value("whisper_model", ""))
-        if not Path(model).is_file():
-            model, _ = QFileDialog.getOpenFileName(self, "Whisper model file", "", "Whisper model (ggml-*.bin)")
-            if not model:
-                return
-        if not model.isascii():
-            self.status.setText("Whisper cannot open a model whose folder or file name has non-English letters")
-            return
-        self.settings.setValue("whisper_model", model)
+        ffmpeg, model = tools
         token_file = Path(self.settings.fileName()).with_name("genius_token.txt")  # optional, for songs that are not Greek
         token = read_text(token_file).strip().lstrip("\ufeff") if token_file.is_file() else ""
         self._identifying = True
