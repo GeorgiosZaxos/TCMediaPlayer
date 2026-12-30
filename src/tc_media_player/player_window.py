@@ -94,6 +94,19 @@ LIVE_TV_DEFAULTS = [
       for code, name in FAST_COUNTRIES.items()),
     {"name": "free-us-tv: Pluto, Samsung, Plex, Roku (US, with TV guide)",
      "url": "https://raw.githubusercontent.com/Smore10/free-us-tv/main/playlist.m3u"},
+    {"name": "greek-iptv (skarveem): Greece, with TV guide",
+     "url": "https://raw.githubusercontent.com/skarveem/greek-iptv/main/greek_tv.m3u", "epg": "https://ext.greektv.app/epg/epg.xml.gz"},
+    {"name": "greek-iptv-list (xbaladis): Greek channels, extensive",
+     "url": "https://raw.githubusercontent.com/xbaladis/greek-iptv-list/main/greek_channels.m3u"},
+    {"name": "Greek-iptv-list (sainiok): Greek sports",
+     "url": "https://raw.githubusercontent.com/sainiok/Greek-iptv-list/main/Greek%20iptv%20m3u"},
+    {"name": "iptv-playlist (daedalus317): English TV, with TV guide",
+     "url": "https://raw.githubusercontent.com/daedalus317/iptv-playlist/main/channels.m3u",
+     "epg": "https://raw.githubusercontent.com/daedalus317/iptv-playlist/main/epg.xml.gz"},
+    {"name": "free-iptv (bstillitano): Australia, UK, US, Malta, with TV guide",
+     "url": "https://raw.githubusercontent.com/bstillitano/free-iptv/main/playlists/free-tv.m3u"},
+    {"name": "IPTV-Scraper-Zilla: Xumo, with TV guide", "url": "https://raw.githubusercontent.com/abusaeeidx/IPTV-Scraper-Zilla/main/xumo_playlist.m3u"},
+    {"name": "IPTV-Scraper-Zilla: Roku", "url": "https://raw.githubusercontent.com/abusaeeidx/IPTV-Scraper-Zilla/main/Roku-All.m3u"},
 ]
 GREEK = re.compile("[Ͱ-Ͽἀ-῿]")
 LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
@@ -191,8 +204,10 @@ def unused_path(path: Path) -> Path:
     return path
 
 
-def live_tv_sources(path: Path) -> list[tuple[str, str]]:
-    """`(name, url)` of each Live TV source in the user's JSON file, which is created with the defaults if missing.
+def live_tv_sources(path: Path) -> list[tuple[str, str, str]]:
+    """`(name, url, epg)` of each Live TV source in the user's JSON file, which is created with the defaults if missing.
+
+    `epg`, optional, is a TV guide URL used instead of the one the playlist names.
 
     Entries without a text name and url are skipped; raises OSError or ValueError if the file cannot be read."""
     if not path.exists():
@@ -200,7 +215,7 @@ def live_tv_sources(path: Path) -> list[tuple[str, str]]:
         path.write_text(json.dumps(LIVE_TV_DEFAULTS, indent=2, ensure_ascii=False), encoding="utf-8")
     data = json.loads(path.read_text(encoding="utf-8-sig"))  # -sig: Notepad may add a BOM
     return [
-        (s["name"].strip(), s["url"].strip())
+        (s["name"].strip(), s["url"].strip(), s["epg"].strip() if isinstance(s.get("epg"), str) else "")
         for s in (data if isinstance(data, list) else [])
         if isinstance(s, dict) and isinstance(s.get("name"), str) and isinstance(s.get("url"), str) and s["url"].strip()
     ]
@@ -517,7 +532,7 @@ class PlayerWindow(QWidget):
 
         self.status = QLabel()
         # The playing file's name above the video; the full path is in its tooltip.
-        self.file_label = QLabel(textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.file_label = QLabel(textFormat=Qt.TextFormat.RichText, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
         self.file_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.file_label.setStyleSheet("font-weight: bold; padding: 2px 4px;")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -638,7 +653,7 @@ class PlayerWindow(QWidget):
         """The current entry if it is a local file; streams have no resume, lyrics, sidecars or tags."""
         return self.current if isinstance(self.current, Path) else None
 
-    def load_file(self, target: str | Path) -> None:
+    def load_file(self, target: str | Path, epg: str = "") -> None:
         """Open a media file, an .m3u/.m3u8 file or a URL (TC, CLI, drops, Open dialog, Ctrl+U)."""
         target = str(target).strip()
         self._list_reply = None  # a list still downloading must not replace what is opened now
@@ -648,7 +663,7 @@ class PlayerWindow(QWidget):
                 request = QNetworkRequest(QUrl(target))
                 request.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, APP_NAME)
                 reply = self._list_reply = self.net.get(request)
-                reply.finished.connect(lambda: self._on_list_reply(reply))
+                reply.finished.connect(lambda: self._on_list_reply(reply, epg))
             else:
                 self._set_playlist([(target, target, {})])
             return
@@ -663,7 +678,7 @@ class PlayerWindow(QWidget):
         elif not path.is_file():
             self.status.setText(f"Not found: {path}")
         elif path.suffix[1:].lower() in PLAYLIST_EXTENSIONS:
-            self._open_list(read_text(path), path)
+            self._open_list(read_text(path), path, epg)
         elif path in self.playlist:
             self._play(path)
         else:
@@ -715,7 +730,7 @@ class PlayerWindow(QWidget):
             self.sub_files = subtitle_files(path)
             self._select_sub(saved)
 
-    def _on_list_reply(self, reply: QNetworkReply) -> None:
+    def _on_list_reply(self, reply: QNetworkReply, epg: str = "") -> None:
         reply.deleteLater()
         if reply is not self._list_reply:
             return
@@ -724,16 +739,16 @@ class PlayerWindow(QWidget):
         if reply.error() != QNetworkReply.NetworkError.NoError:
             self.status.setText(f"Cannot open {url}: {reply.errorString()}")
             return
-        self._open_list(decode_text(bytes(reply.readAll())), url)
+        self._open_list(decode_text(bytes(reply.readAll())), url, epg)
 
-    def _open_list(self, text: str, source: Path | str) -> None:
+    def _open_list(self, text: str, source: Path | str, epg: str = "") -> None:
         name = source.name if isinstance(source, Path) else source
         if "#EXT-X-" in text:  # an HLS stream, not a list of entries
             self._set_playlist([(source, name, {})])
             return
         entries = parse_m3u(text, source.parent if isinstance(source, Path) else source)
         if entries:
-            self.epg_urls = m3u_epg_urls(text)
+            self.epg_urls = [epg] if epg else m3u_epg_urls(text)
             self._set_playlist(entries)
         else:
             self.status.setText(f"No entries in {name}")
@@ -784,7 +799,11 @@ class PlayerWindow(QWidget):
         self.title = self.playlist_view.item(row).text()
         self.setWindowTitle(f"{self.title} - {APP_NAME}")
         self.status.setText(self.title)
-        self.file_label.setText(target.name if isinstance(target, Path) else str(target))
+        if isinstance(target, Path):
+            self.file_label.setText(html.escape(target.name))
+        else:  # a stream: its channel name in red before the address, unless the name is the address
+            name = f"<span style='color:#E5484D'>{html.escape(self.title)}</span>&nbsp;&nbsp; " if self.title != target else ""
+            self.file_label.setText(name + html.escape(target))
         self.file_label.setToolTip(str(target))
         self._pending_resume, self.subs, self._sub_text, self._error = 0, [], None, ""
         self._loading = False
@@ -938,16 +957,16 @@ class PlayerWindow(QWidget):
         except (OSError, ValueError) as exc:  # a typo in the user's file must not break the menu
             sources = []
             self.status.setText(f"Cannot read {self.tv_sources_path.name}: {exc}")
-        for name, url in sources:
-            menu.addAction(name or url, lambda _=False, url=url: self.live_tv(url))
+        for name, url, epg in sources:
+            menu.addAction(name or url, lambda _=False, url=url, epg=epg: self.live_tv(url, epg))
         menu.addSeparator()
         menu.addAction("Edit sources…", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.tv_sources_path))))
 
-    def live_tv(self, source: str) -> None:
+    def live_tv(self, source: str, epg: str = "") -> None:
         """Open a Live TV playlist; the playlist panel opens so a country or channel can be typed in its filter."""
         self.playlist_panel.show()
         self.filter.setFocus()
-        self.load_file(source)
+        self.load_file(source, epg)
 
     def toggle_fullscreen(self) -> None:
         for page in (self.video_box, self.art_page):

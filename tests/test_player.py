@@ -109,6 +109,7 @@ def test_parse_m3u(tmp_path):
         ("rtsp://cam/feed", "Plain", {}),
     ]
     assert m3u_epg_urls(text) == ["a", "b"]
+    assert m3u_epg_urls('#EXTM3U x-tvg-url="g.gz" url-tvg="g.gz"') == ["g.gz"]  # one guide named twice
     remote = parse_m3u("sub/x.ts\n/abs.ts\n", "https://h.example/lists/tv.m3u")
     assert [loc for loc, _, _ in remote] == ["https://h.example/lists/sub/x.ts", "https://h.example/abs.ts"]
 
@@ -397,6 +398,9 @@ def test_epg_parse_pick_and_grid(app, tmp_path):
     win.audio.setMuted(True)
     win.load_file(lst)
     assert win.epg_urls == ["https://e.example/a.xml"]
+    win.load_file(lst, "https://mine.example/guide.xml.gz")  # a Live TV source's own guide wins
+    assert win.epg_urls == ["https://mine.example/guide.xml.gz"]
+    win.load_file(lst)
     win.net.get = lambda request: type("R", (), {"finished": type("S", (), {"connect": lambda *a: None})()})()
     win.show_guide()
     grid = win.guide
@@ -409,6 +413,12 @@ def test_epg_parse_pick_and_grid(app, tmp_path):
     grid.table.cellDoubleClicked.emit(0, 0)
     assert win.current == "http://127.0.0.1:9/ert1"
     assert grid.table.verticalHeaderItem(0).text() == "ERT 1" and grid.table.horizontalHeaderItem(0).text()
+    grid.filter.setText("ért")  # channel name filter, any case or accents
+    assert not grid.table.isRowHidden(0)
+    grid.filter.setText("skai")
+    assert grid.table.isRowHidden(0)
+    grid.render()  # new programmes arriving keep the filter
+    assert grid.table.isRowHidden(0)
     grid.close()
     win.close()
     QCoreApplication.processEvents()
@@ -885,7 +895,7 @@ def test_zoom_keeps_picture_bottom_and_live_tv(app, monkeypatch):
     win.change_zoom(-100)
     assert win.zoom == 1.0 and win.video.geometry().getRect() == (0, 0, 400, 300)
     opened = []
-    monkeypatch.setattr(win, "load_file", opened.append)
+    monkeypatch.setattr(win, "load_file", lambda url, epg="": opened.append((url, epg) if epg else url))
     monkeypatch.setattr("tc_media_player.player_window.QDesktopServices.openUrl", lambda url: opened.append(url))
     sources = win.tv_sources_path
     sources.unlink(missing_ok=True)
@@ -899,6 +909,9 @@ def test_zoom_keeps_picture_bottom_and_live_tv(app, monkeypatch):
     assert len(menu_texts()) == len(LIVE_TV_DEFAULTS) + 1 and sources.is_file()  # defaults written on first use + "Edit sources…"
     win.tv_btn.menu().actions()[0].trigger()
     assert opened == [FREE_TV] and not win.playlist_panel.isHidden()
+    i = max(i for i, s in enumerate(LIVE_TV_DEFAULTS) if "epg" in s)  # a source naming its own TV guide
+    win.tv_btn.menu().actions()[i].trigger()
+    assert opened[-1] == (LIVE_TV_DEFAULTS[i]["url"], LIVE_TV_DEFAULTS[i]["epg"])
     win.tv_btn.menu().actions()[-1].trigger()  # Edit sources…
     assert opened[-1].toLocalFile() == str(sources).replace("\\", "/")
     # The user's own list: Notepad's BOM, an entry without a url and a non-dict are skipped.
@@ -929,6 +942,7 @@ def test_stream_shows_loading_until_connected_also_on_channel_change(app):
     assert window.status.text() == f"Loading Channel A: {a}"
     window._on_media_status(QMediaPlayer.MediaStatus.LoadedMedia)
     assert window.status.text() == "Channel A"
+    assert "Channel A</span>" in window.file_label.text() and window.file_label.text().endswith(a)  # name before address
     window.play_next()
     window._update_view()  # what hasVideoChanged/metaDataChanged trigger on the switch
     assert "Loading Channel B" in window.art.text() and b in window.art.text()

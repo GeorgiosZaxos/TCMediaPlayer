@@ -36,9 +36,15 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   and [IPTV Nexus](https://github.com/dearbulut/iptv) (all working channels, Greek-language, and 14 European
   countries plus the USA), then [Pluto TV and Samsung TV Plus](https://github.com/BuddyChewChew/app-m3u-generator)
   for Germany, UK, France, Italy, Spain and the USA, and [free-us-tv](https://github.com/Smore10/free-us-tv)
-  (US Pluto, Samsung, Plex and Roku in one list); all but Free-TV come with a TV guide. **Edit sources…** opens `%APPDATA%\TCMediaPlayer\live_tv.json`, a list of
-  `{"name": ..., "url": ...}` entries; a url may also be a local `.m3u` file. Changes apply the next time the menu opens
-- Network streams (http, https, rtsp, HLS, ...). An entry that shows "Cannot play" is offline or refuses FFmpeg's
+  (US Pluto, Samsung, Plex and Roku in one list), then Greek lists from
+  [skarveem](https://github.com/skarveem/greek-iptv) (with TV guide), [xbaladis](https://github.com/xbaladis/greek-iptv-list)
+  (extensive) and [sainiok](https://github.com/sainiok/Greek-iptv-list) (sports), and English TV from
+  [daedalus317](https://github.com/daedalus317/iptv-playlist) (with TV guide), and
+  [free-iptv](https://github.com/bstillitano/free-iptv) (Australia, UK, US and Malta, with TV guide),
+  and Xumo (with TV guide) and Roku from [IPTV-Scraper-Zilla](https://github.com/abusaeeidx/IPTV-Scraper-Zilla). **Edit sources…** opens `%APPDATA%\TCMediaPlayer\live_tv.json`, a list of
+  `{"name": ..., "url": ...}` entries; a url may also be a local `.m3u` file, and an optional `"epg": ...` TV guide URL
+  replaces the one the list names. Changes apply the next time the menu opens
+- Network streams (http, https, rtsp, HLS, ...); the channel's name shows in red before its address at the top. An entry that shows "Cannot play" is offline or refuses FFmpeg's
   user agent; press N for the next
 
 **Subtitles**
@@ -48,7 +54,7 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   [subliminal](https://github.com/Diaoul/subliminal); saved as `Movie.en.srt`, never over an existing file
 
 **Music**
-- Cover art, or title/artist/album
+- Cover art, or title/artist/album; timed lyrics light the line being sung and fade the lines already sung
 - Lyrics from a `.lrc`/`.txt` next to the song or its tags, else searched online by artist/title on
   [LRCLIB](https://lrclib.net), then [stixoi.info](https://stixoi.info) for Greek titles (untimed)
 - Timed lyrics follow the song; plain ones are upgraded when LRCLIB has a matching timed version, or sync them
@@ -97,7 +103,7 @@ Not included: equalizer and audio filters (Qt Multimedia has no API for them), A
 | L / H / Ctrl+L | Loop mode / shuffle / playlist panel |
 | I | Media info |
 | Ctrl+O / Ctrl+U | Open file / open URL (stream or playlist) |
-| G | TV guide grid for the channels shown in the playlist panel (from the list's `x-tvg-url`) |
+| G | TV guide grid for the channels shown in the playlist panel (from the source's `epg`, else the list's `x-tvg-url`); its box filters channels by name |
 | Esc | Leave fullscreen, or close the Lister |
 
 ## Development

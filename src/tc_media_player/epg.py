@@ -4,22 +4,29 @@ from __future__ import annotations
 
 import gzip
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtNetwork import QNetworkReply, QNetworkRequest
-from PyQt6.QtWidgets import QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QLabel, QLineEdit, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 SLOT = timedelta(minutes=30)
 SLOTS = 12  # 6 hours
 HEADER_URLS = re.compile(r'(?:x-tvg-url|url-tvg)="([^"]*)"')
 
 
+def _plain(text: str) -> str:
+    """Lower case without accents, so "σκαι" finds "Σκάι"."""
+    return "".join(c for c in unicodedata.normalize("NFD", text.casefold()) if not unicodedata.combining(c))
+
+
 def m3u_epg_urls(text: str) -> list[str]:
     """XMLTV URLs from the `#EXTM3U x-tvg-url="a, b"` header line."""
     header = next((line for line in text.splitlines() if line.startswith("#EXTM3U")), "")
-    return [u.strip() for match in HEADER_URLS.findall(header) for u in match.split(",") if u.strip()]
+    # dict: lists often name one guide under both x-tvg-url and url-tvg; download it once
+    return list(dict.fromkeys(u.strip() for match in HEADER_URLS.findall(header) for u in match.split(",") if u.strip()))
 
 
 def pick_epg_urls(urls: list[str], countries: set[str]) -> list[str]:
@@ -74,7 +81,10 @@ class GuideWindow(QWidget):
         self.info = QLabel()
         self.table = QTableWidget(editTriggers=QTableWidget.EditTrigger.NoEditTriggers)
         self.table.cellDoubleClicked.connect(lambda row, _col: self.player._play(self.player.playlist[self.rows[row]]))
+        self.filter = QLineEdit(placeholderText="Filter channels by name", clearButtonEnabled=True)
+        self.filter.textChanged.connect(self._apply_filter)
         layout = QVBoxLayout(self)
+        layout.addWidget(self.filter)
         layout.addWidget(self.info)
         layout.addWidget(self.table)
 
@@ -135,3 +145,9 @@ class GuideWindow(QWidget):
             f"{len(self.rows)} channels with a guide ID, {shown} with programmes{loading}. "
             "Filter the playlist (e.g. a country) to choose channels; double-click to play."
         )
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        text = _plain(self.filter.text().strip())
+        for row, playlist_row in enumerate(self.rows):
+            self.table.setRowHidden(row, text not in _plain(self.player.playlist_view.item(playlist_row).text()))
