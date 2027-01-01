@@ -171,6 +171,14 @@ def test_guided_writes_heard_lines_as_lyrics_and_keeps_the_rest():
     assert identify.guided(segments[1:2], []) == [(6000, "something not in the lyrics at all")]
 
 
+def test_lyrics_language_skips_detection_for_greek_and_english():
+    assert identify.lyrics_language(["Άπονη καρδιά", "Δεν καταλαβαίνεις"]) == "el"
+    assert identify.lyrics_language(["Hello darkness, my old friend", "I've come to talk with you again"]) == "en"
+    assert identify.lyrics_language(["Non, je ne regrette rien", "Ni le bien qu'on m'a fait"]) == "auto"
+    assert identify.lyrics_language(["Nel blu dipinto di blu", "Felice di stare lassù"]) == "auto"
+    assert identify.lyrics_language([]) == "auto"
+
+
 def test_transcribe_song_drops_other_languages_and_listens_again_to_silent_stretches(monkeypatch):
     runs = []
 
@@ -184,3 +192,6 @@ def test_transcribe_song_drops_other_languages_and_listens_again_to_silent_stret
     assert identify.transcribe_song(Path("x.mp3"), "ffmpeg", "model", 80) == [
         (30000, 34000, "Πες μου λοιπόν"), (60000, 64000, "που σε ρωτάω")]
     assert runs == [(0.0, "auto"), (33.0, "el")]
+    runs.clear()
+    identify.transcribe_song(Path("x.mp3"), "ffmpeg", "model", 80, "el")  # Greek lyrics: no detection
+    assert runs[0] == (0.0, "el")

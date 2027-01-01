@@ -518,8 +518,13 @@ class PlayerWindow(QWidget):
         self.auto_fetch.setChecked(bool(self.settings.value("auto_fetch_extras", False, bool)))
         self._scan_id, self._scanned_dirs = 0, set()
         panel.addWidget(self.playlist_view)
-        panel.addWidget(self._button("list-x", "Clear", "Stop and empty the playlist (files are kept)", self.clear_playlist))
-        panel.addWidget(self.auto_fetch)
+        clear = self._button("list-x", "Clear", "Stop and empty the playlist (files are kept)", self.clear_playlist)
+        clear.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        row = QHBoxLayout()
+        row.addWidget(clear)
+        self.auto_fetch.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # never blocks narrowing the window
+        row.addWidget(self.auto_fetch, 1)
+        panel.addLayout(row)
         splitter = QSplitter()
         splitter.addWidget(media)
         splitter.addWidget(self.playlist_panel)
@@ -746,7 +751,7 @@ class PlayerWindow(QWidget):
         if "#EXT-X-" in text:  # an HLS stream, not a list of entries
             self._set_playlist([(source, name, {})])
             return
-        entries = parse_m3u(text, source.parent if isinstance(source, Path) else source)
+        entries = sorted(parse_m3u(text, source.parent if isinstance(source, Path) else source), key=lambda e: e[1].casefold())
         if entries:
             self.epg_urls = [epg] if epg else m3u_epg_urls(text)
             self._set_playlist(entries)
@@ -1079,9 +1084,10 @@ class PlayerWindow(QWidget):
         if (tools := self._whisper("Transcribing")) is None:
             return
         lyrics = [text for _, text in self.lyrics]
+        language = identify.lyrics_language(lyrics)
         self._syncing.add(path)
         self.status.setText(f"Transcribing {path.name} (about {max(1, round(duration / 180))} min)…")
-        self._in_background(lambda: identify.guided(identify.transcribe_song(path, *tools, duration), lyrics),
+        self._in_background(lambda: identify.guided(identify.transcribe_song(path, *tools, duration, language), lyrics),
                             lambda result: self._on_transcribed(path, result))
 
     def _on_transcribed(self, path: Path, lines) -> None:

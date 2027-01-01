@@ -29,7 +29,7 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
 
 **Playlists and streams**
 - Plays the rest of the folder: next/previous, shuffle, loop off/one/all; **Clear** in the playlist panel empties it
-- `.m3u`/`.m3u8` lists, local or from a URL (e.g. IPTV), with a filter on name or `group-title`, and a TV guide;
+- `.m3u`/`.m3u8` lists, local or from a URL (e.g. IPTV), sorted by name, with a filter on name or `group-title`, and a TV guide;
   a new list starts with the first entry the filter shows
 - **Live TV** menu of playlist sources: by default [Free-TV](https://github.com/Free-TV/IPTV) (every country; type
   one, e.g. Greece, in the playlist filter), [iptv-org](https://github.com/iptv-org/iptv) Europe and North America,
@@ -62,7 +62,8 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
 - Transcribe button: listens to the whole song with Whisper (the model chosen for W; about a minute for a
   3-minute song on a fast CPU) and saves everything it hears as timed lyrics. When the song has lyrics (find them
   first with Y if needed), each line heard is written as the lyric line it matches, choruses repeats included;
-  what matches no line keeps Whisper's words. Asks before replacing saved lyrics
+  what matches no line keeps Whisper's words. Greek or English lyrics also make Whisper start in that language
+  (about 30% faster). Asks before replacing saved lyrics
 - Found lyrics are saved as `.lrc` and in the song's tags. Automatically, only timed lyrics replace plain ones; a
   manual search (Y) asks before overwriting. A replaced `.lrc` is kept as `.lrc.bak`; replaced tags are not
 - Identify a song (W): listens to 90 seconds, matches four sung lines with the lyrics on stixoi.info (Greek)

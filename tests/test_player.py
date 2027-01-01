@@ -309,8 +309,8 @@ def test_local_m3u_playlist_and_filter(app, tmp_path, no_online_lyrics):
     hls.write_text("#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg1.ts\n", encoding="utf-8")
     lst = tmp_path / "mix.m3u"
     lst.write_text(
-        '#EXTM3U\n#EXTINF:1 group-title="Greece",First Song\nmusic/01.wav\n'
-        '#EXTINF:1 group-title="Albania",Second\nmusic/02.wav\nhttp://127.0.0.1:9/radio\n',
+        '#EXTM3U\n#EXTINF:-1,third radio\nhttp://127.0.0.1:9/radio\n'  # out of order: lists show sorted by name
+        '#EXTINF:1 group-title="Albania",Second\nmusic/02.wav\n#EXTINF:1 group-title="Greece",First Song\nmusic/01.wav\n',
         encoding="utf-8",
     )
     win = PlayerWindow()
@@ -329,7 +329,7 @@ def test_local_m3u_playlist_and_filter(app, tmp_path, no_online_lyrics):
     win.play_next()
     win.play_next()
     assert win.current == "http://127.0.0.1:9/radio" and win.local is None
-    assert win.windowTitle().startswith("http://127.0.0.1:9/radio") and not win.lyrics
+    assert win.windowTitle().startswith("third radio") and not win.lyrics
     win.load_file(hls)  # HLS media playlist: one stream, not a list of segments
     assert win.playlist == [hls]
     assert all(isinstance(p, Path) and p.suffix == ".wav" for p in no_online_lyrics)  # never for a stream
@@ -794,7 +794,7 @@ def test_clear_playlist(app, tmp_path):
     win = PlayerWindow()
     win.load_file(song)
     assert wait_until(lambda: win.player.position() > 0)
-    win.playlist_panel.layout().itemAt(2).widget().click()
+    win.playlist_panel.layout().itemAt(2).layout().itemAt(0).widget().click()  # Clear, beside the fetch box
     QTest.qWait(100)
     assert win.playlist == [] and win.playlist_view.count() == 0 and win.current is None
     assert win.player.source().isEmpty() and win.time_label.text() == "0:00 / 0:00"

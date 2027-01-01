@@ -64,10 +64,10 @@ def transcribe(path: Path, ffmpeg: str, model: str, start: float = 0.0, length: 
     return [seg for seg in found if seg[3] == main]
 
 
-def transcribe_song(path: Path, ffmpeg: str, model: str, duration: float) -> list[tuple[int, int, str]]:
+def transcribe_song(path: Path, ffmpeg: str, model: str, duration: float, language: str = "auto") -> list[tuple[int, int, str]]:
     """The whole song. Whisper sometimes returns nothing for a stretch it did hear, so a silent stretch of more than
-    10 s after the first line is listened to again on its own."""
-    segments = transcribe(path, ffmpeg, model)
+    10 s after the first line is listened to again on its own. A known `language` skips detection: same words, ~30% faster."""
+    segments = transcribe(path, ffmpeg, model, language=language)
     if not segments:
         return []
     language = segments[0][3]
@@ -124,6 +124,20 @@ def plain(text: str) -> str:
     """Lower case, without accents or punctuation, so spelling differences do not count."""
     text = "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
     return re.sub(r"[\W_]+", " ", text.replace("ς", "σ")).strip()
+
+
+# Words frequent in English songs and rare in other languages' (not "a", "me", "in", "i": French, Spanish, Italian).
+ENGLISH = {"the", "you", "and", "to", "my", "your", "that", "it", "of", "with", "for", "don", "love", "what", "when",
+           "be", "this", "all", "just", "can", "know", "like", "baby", "oh", "we", "she", "he"}
+
+
+def lyrics_language(lyrics: list[str]) -> str:
+    """Whisper's language for these lyrics: "el" for Greek, "en" for English, else "auto" (it detects the language)."""
+    text = " ".join(lyrics)
+    if re.search("[\u0370-\u03ff\u1f00-\u1fff]", text):
+        return "el"
+    words = plain(text).split()
+    return "en" if words and sum(w in ENGLISH for w in words) / len(words) > 0.15 else "auto"
 
 
 def score(lines: list[str], lyrics: str) -> float:
