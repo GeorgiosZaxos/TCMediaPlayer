@@ -171,6 +171,38 @@ def test_guided_writes_heard_lines_as_lyrics_and_keeps_the_rest():
     assert identify.guided(segments[1:2], []) == [(6000, "something not in the lyrics at all")]
 
 
+def test_misheard_lines_are_written_from_the_order_of_the_lyrics(monkeypatch):
+    lyrics = ["Μέσα στο τζάκετ μου σκυφτός", "γραμμή Βικτώρια Πειραιά", "καθώς στριγγλίζουν οι γραμμές",
+              "Φριχτές οι φάτσες γύρω μου", "και με κοιτούν ειρωνικά", "μες στο δωμάτιο μοναχός", "κι ο Ντίλαν να μου τραγουδά"]
+    segments = [(30000, 33000, "γραμμή Βικτώρια Πειραιά"), (34000, 37000, "καθώς τριγλίζουν οι γραμμές"),
+                (38000, 39000, "να με αρχίσει. Έλα!"), (52000, 54000, "Έχεις εφάξες γύρω μου"),
+                (56000, 58000, "και με κοιτούν ηρωνικά"), (60000, 61000, "Ευχαριστώ."), (64000, 66000, "κι ο Τίλαν να μου τραγουδά")]
+    assert identify.guided(segments, lyrics) == list(zip((26000, 30000, 34000, 52000, 56000, 60000, 64000), lyrics))
+
+    # three or more lines never heard are left out, and what was heard there stays
+    other = ["Άλλη στροφή εντελώς", "δεν την είπε ποτέ", "ούτε κι αυτή εδώ"]
+    assert [t for _, t in identify.guided(segments[:3] + segments[4:5], [*lyrics[1:3], *other, lyrics[4]])] == [
+        *lyrics[1:3], "να με αρχίσει. Έλα!", lyrics[4]]
+
+    runs = []
+    monkeypatch.setattr(identify, "transcribe", lambda *a, **k: runs.append(a[3:4]) or [(*s, "el") for s in segments])
+    identify.transcribe_song(Path("x.mp3"), "ffmpeg", "model", 70, "el", lyrics)
+    assert runs == [()]  # not again in the solo: no line is missing there
+
+
+def test_log_level_is_kept_and_hides_what_is_below_it(app, no_online_lyrics):
+    win = PlayerWindow()
+    levels = {a.text(): a for a in win.status.actions()}
+    levels["Log: Errors only"].trigger()
+    identify.log.info("hidden")
+    levels["Log: Everything (debug)"].trigger()
+    identify.log.debug("shown")
+    text = win.log_path.read_text(encoding="utf-8")
+    assert "shown" in text and "hidden" not in text and win.settings.value("log_level") == "DEBUG"
+    levels["Log: Steps (normal)"].trigger()
+    win.close()
+
+
 def test_lyrics_language_skips_detection_for_greek_and_english():
     assert identify.lyrics_language(["Άπονη καρδιά", "Δεν καταλαβαίνεις"]) == "el"
     assert identify.lyrics_language(["Hello darkness, my old friend", "I've come to talk with you again"]) == "en"

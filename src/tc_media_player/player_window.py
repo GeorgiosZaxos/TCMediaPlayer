@@ -7,6 +7,7 @@ import glob
 import hashlib
 import html
 import json
+import logging
 import random
 import re
 import shutil
@@ -20,7 +21,7 @@ from urllib.parse import urlencode, urljoin
 import mutagen
 from mutagen.id3 import USLT
 from PyQt6.QtCore import QEvent, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, pyqtSignal
-from PyQt6.QtGui import QAction, QDesktopServices, QImage, QKeyEvent, QPixmap
+from PyQt6.QtGui import QAction, QActionGroup, QDesktopServices, QImage, QKeyEvent, QPixmap
 from PyQt6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -53,7 +54,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from tc_media_player import identify
+from tc_media_player import identify, log as logfile
 from tc_media_player import APP_NAME, MEDIA_EXTENSIONS, PLAYLIST_EXTENSIONS, VIDEO_EXTENSIONS
 from tc_media_player.epg import GuideWindow, m3u_epg_urls
 from tc_media_player.icons import icon
@@ -109,6 +110,7 @@ LIVE_TV_DEFAULTS = [
     {"name": "IPTV-Scraper-Zilla: Roku", "url": "https://raw.githubusercontent.com/abusaeeidx/IPTV-Scraper-Zilla/main/Roku-All.m3u"},
 ]
 GREEK = re.compile("[Ͱ-Ͽἀ-῿]")
+log = logging.getLogger(__name__)
 LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 SUB_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d+)")
 SUB_EXTENSIONS = ("srt", "ass", "ssa")
@@ -536,6 +538,7 @@ class PlayerWindow(QWidget):
         self.time_label = QLabel("0:00 / 0:00")
 
         self.status = QLabel()
+        self._add_log_menu()
         # The playing file's name above the video; the full path is in its tooltip.
         self.file_label = QLabel(textFormat=Qt.TextFormat.RichText, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
         self.file_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -799,6 +802,8 @@ class PlayerWindow(QWidget):
         """Play an entry of the current playlist."""
         self._save_position()
         self.current = target
+        # only a stream's host: its address may hold a private key
+        log.info("Opening %s", target if isinstance(target, Path) else QUrl(target).host())
         row = self.playlist.index(target)
         self.playlist_view.setCurrentRow(row)
         self.title = self.playlist_view.item(row).text()
@@ -954,6 +959,22 @@ class PlayerWindow(QWidget):
     def tv_sources_path(self) -> Path:
         return Path(self.settings.fileName()).parent / "live_tv.json"  # next to the settings, e.g. %APPDATA%\TCMediaPlayer
 
+    def _add_log_menu(self) -> None:
+        """Right-click on the status text: how much the log tells, and the log itself."""
+        self.log_path = Path(self.settings.fileName()).with_name("TCMediaPlayer.log")
+        level = str(self.settings.value("log_level", "INFO"))
+        logfile.start(self.log_path, level)
+        group = QActionGroup(self)
+        for name, text in zip(logfile.LEVELS, ("Errors only", "Warnings", "Steps (normal)", "Everything (debug)")):
+            action = QAction(f"Log: {text}", self, checkable=True, checked=name == logfile.set_level(level))
+            action.triggered.connect(lambda _=False, name=name: self.settings.setValue("log_level", logfile.set_level(name)))
+            group.addAction(action)
+            self.status.addAction(action)
+        show = QAction("Open log", self)
+        show.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.log_path))))
+        self.status.addAction(show)
+        self.status.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+
     def _fill_tv_menu(self) -> None:
         menu = self.tv_btn.menu()
         menu.clear()
@@ -1087,7 +1108,7 @@ class PlayerWindow(QWidget):
         language = identify.lyrics_language(lyrics)
         self._syncing.add(path)
         self.status.setText(f"Transcribing {path.name} (about {max(1, round(duration / 180))} min)…")
-        self._in_background(lambda: identify.guided(identify.transcribe_song(path, *tools, duration, language), lyrics),
+        self._in_background(lambda: identify.guided(identify.transcribe_song(path, *tools, duration, language, lyrics), lyrics),
                             lambda result: self._on_transcribed(path, result))
 
     def _on_transcribed(self, path: Path, lines) -> None:
@@ -1411,6 +1432,7 @@ class PlayerWindow(QWidget):
             try:
                 result = work()
             except Exception as exc:  # providers raise many types; report it, never kill the player
+                log.warning("Background work failed", exc_info=True)
                 result = exc
             self._bg_done.emit(done, result)
 
@@ -1556,6 +1578,7 @@ class PlayerWindow(QWidget):
     def _show_error(self, message: str) -> None:
         """Failure on the media area too: in TC or fullscreen the status line is easy to miss."""
         self._error = f"Cannot play: {message}"
+        log.error("Cannot play: %s", message)
         self.status.setText(self._error)
         self._update_view()
 

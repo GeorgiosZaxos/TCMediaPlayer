@@ -61,8 +61,9 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   yourself with T
 - Transcribe button: listens to the whole song with Whisper (the model chosen for W; about a minute for a
   3-minute song on a fast CPU) and saves everything it hears as timed lyrics. When the song has lyrics (find them
-  first with Y if needed), each line heard is written as the lyric line it matches, choruses repeats included;
-  what matches no line keeps Whisper's words. Greek or English lyrics also make Whisper start in that language
+  first with Y if needed), each line heard is written as the lyric line it matches, choruses repeats included, and
+  lines misheard or missed between two known ones are filled in from the order of the lyrics (their time may be an
+  estimate); anything else keeps Whisper's words. Greek or English lyrics also make Whisper start in that language
   (about 30% faster). Asks before replacing saved lyrics
 - Found lyrics are saved as `.lrc` and in the song's tags. Automatically, only timed lyrics replace plain ones; a
   manual search (Y) asks before overwriting. A replaced `.lrc` is kept as `.lrc.bak`; replaced tags are not
@@ -73,6 +74,11 @@ packs or VLC: Qt's FFmpeg backend ships inside the PyQt6 wheel.
   filter) on the PATH and a [Whisper model](https://huggingface.co/ggerganov/whisper.cpp). Only text is sent, never audio.
   For songs that are not Greek, put a free [Genius](https://genius.com/api-clients) access token in
   `%APPDATA%\TCMediaPlayer\genius_token.txt`
+
+**Log**
+- `%APPDATA%\TCMediaPlayer\TCMediaPlayer.log`: right-click the status text to open it or to choose how much it tells.
+  Errors only, Warnings, Steps (normal: each step and its time) or Everything (debug: every line heard, how well it
+  fits, every lyrics search). The choice is kept; the file is renamed to `.log.1` at 2 MB
 
 Button icons: [Lucide](https://lucide.dev) (ISC license).
 

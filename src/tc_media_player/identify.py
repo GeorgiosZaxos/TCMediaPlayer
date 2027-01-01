@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
 import subprocess
 import time
@@ -14,12 +15,14 @@ import urllib.request
 from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
-from urllib.parse import urlencode
+from statistics import median
+from urllib.parse import unquote, urlencode
 
 import mutagen
 
 from tc_media_player import APP_NAME
 
+log = logging.getLogger(__name__)
 SEARCH = "https://lrclib.net/api/search"
 GREEK = "https://stixoi.info"
 GENIUS = "https://api.genius.com/search"
@@ -50,6 +53,7 @@ def transcribe(path: Path, ffmpeg: str, model: str, start: float = 0.0, length: 
 
     With language "auto", only the lines in the language most heard: in music Whisper invents lines in others."""
     whisper = f"whisper=model={_escape(model.replace(chr(92), '/'))}:language={language}:queue=30:"
+    began = time.monotonic()
     run = subprocess.run(
         [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-ss", f"{start:.3f}", "-t", f"{length}", "-i", str(path),
          "-map", "0:a:0", "-af", rf"aresample=16000,{whisper}destination=pipe\\:2:format=json", "-f", "null", "-"],
@@ -61,57 +65,127 @@ def transcribe(path: Path, ffmpeg: str, model: str, start: float = 0.0, length: 
     found = [(offset + seg["start"], offset + seg["end"], text, seg.get("language", "")) for line in output.splitlines()
              if (text := heard(line)) and (seg := json.loads(line))]
     main = Counter(lang for *_, lang in found).most_common(1)[0][0] if found else ""
+    log.info("Listened to %s from %.1f s, language %s: %d segments in %.1f s",
+             path.name, start, language, len(found), time.monotonic() - began)
+    for begin, end, text, lang in found:
+        log.debug("%s %6.1f-%6.1f [%s] %s", "heard" if lang == main else "dropped", begin / 1000, end / 1000, lang, text)
     return [seg for seg in found if seg[3] == main]
 
 
-def transcribe_song(path: Path, ffmpeg: str, model: str, duration: float, language: str = "auto") -> list[tuple[int, int, str]]:
+def transcribe_song(path: Path, ffmpeg: str, model: str, duration: float, language: str = "auto",
+                    lyrics: list[str] = []) -> list[tuple[int, int, str]]:
     """The whole song. Whisper sometimes returns nothing for a stretch it did hear, so a silent stretch of more than
-    10 s after the first line is listened to again on its own. A known `language` skips detection: same words, ~30% faster."""
+    10 s after the first line is listened to again on its own, unless no line of `lyrics` is missing there.
+    A known `language` skips its detection."""
     segments = transcribe(path, ffmpeg, model, language=language)
     if not segments:
         return []
     language = segments[0][3]
-    starts = [begin for begin, *_ in segments[1:]] + [round(duration * 1000)]
-    for (_, gap_start, *_), gap_end in zip(list(segments), starts):
-        if gap_end - gap_start > 10000:
-            segments += [seg for seg in transcribe(path, ffmpeg, model, max(0.0, gap_start / 1000 - 1),
-                                                   (gap_end - gap_start) / 1000 + 2, language) if gap_start <= seg[0] < gap_end]
+    gaps = list(zip([end for _, end, *_ in segments], [begin for begin, *_ in segments[1:]] + [round(duration * 1000)]))
+    placed = place([seg[:3] for seg in segments], lyrics)
+    for gap_start, gap_end in gaps:
+        if gap_end - gap_start <= 10000:
+            continue
+        before = [n for ms, _, n, _ in placed if ms < gap_end]
+        after = [n for ms, _, n, _ in placed if ms >= gap_end]
+        if before and after and None not in (before[-1], after[0]) and before[-1] == after[0] - 1:
+            log.debug("silent %.1f-%.1f: no lyric line is missing there", gap_start / 1000, gap_end / 1000)
+            continue
+        segments += [seg for seg in transcribe(path, ffmpeg, model, max(0.0, gap_start / 1000 - 1),
+                                               (gap_end - gap_start) / 1000 + 2, language) if gap_start <= seg[0] < gap_end]
     return [seg[:3] for seg in sorted(segments)]
 
 
-def guided(segments: list[tuple[int, int, str]], lyrics: list[str]) -> list[tuple[int, str]]:
-    """Timed lines from what Whisper heard, written as the lyric lines they match (repeats too); what matches
-    no lyric line stays as heard."""
-    lines = list({plain(line): line for line in lyrics if plain(line)}.items())
+Placed = tuple[int, str, int | None, str]  # start (ms), text, its place in the lyrics (None: elsewhere), how it was found
+
+
+def place(segments: list[tuple[int, int, str]], lyrics: list[str]) -> list[Placed]:
+    """What was heard, as lyric lines. First the lines that clearly match, repeats too. Then the lyrics' order helps: a
+    line missing between two found ones takes the words misheard there; one or two not heard at all get a guessed time. Other words stay as heard,
+    except between two lines that follow each other in the lyrics: those are misheard music."""
+    full = [(plain(line), line) for line in lyrics if plain(line)]
     timeline = [(s + (e - s) * k // len(words), w, n) for n, (s, e, text) in enumerate(segments)
                 for words in [plain(text).split()] for k, w in enumerate(words)]
     words = [w for _, w, _ in timeline]
-    out: list[tuple[int, str]] = []
-    covered = [0] * len(segments)  # words of each segment that are in a lyric line
+    used = [False] * len(words)
 
-    def best_at(j: int) -> tuple[float, str, int] | None:
-        """The lyric line that fits best from word j on: (fit, line, end word)."""
+    def best_at(j: int, lines: list[tuple[str, str]], stop: int, least: float) -> tuple[float, int, int] | None:
+        """The line that fits best from word j on: (fit, its index in `lines`, end word)."""
         best = None
-        for wanted, line in lines:
+        for i, (wanted, _) in enumerate(lines):
             n = len(wanted.split())
-            for end in range(j + max(1, n - 1), min(len(words), j + n + 1) + 1):  # Whisper may join or split a word
+            for end in range(j + max(1, n - 1), min(stop, j + n + 1) + 1):  # Whisper may join or split a word
                 match = SequenceMatcher(None, wanted, " ".join(words[j:end]), autojunk=False)
-                if match.quick_ratio() >= 0.7 and (fit := match.ratio()) >= max(0.7, best[0] if best else 0):  # below: misheard
-                    best = (fit, line, end)
+                floor = max(least, best[0] if best else 0)
+                if match.quick_ratio() >= floor and (fit := match.ratio()) >= floor:
+                    best = (fit, i, end)
         return best
 
+    unique = list(dict(full).items())
+    found: list[tuple[int, int, str, str]] = []  # first word, end word, line, how
     j = 0
     while j < len(words):
-        best = best_at(j)
-        if best is None or (later := best_at(j + 1)) and later[0] > best[0]:  # a stray word before the line
+        best = best_at(j, unique, len(words), 0.7)  # below: misheard
+        if best is None or (later := best_at(j + 1, unique, len(words), 0.7)) and later[0] > best[0]:  # a stray word first
             j += 1
             continue
-        out.append((timeline[j][0], best[1]))
-        for k in range(j, best[2]):
-            covered[timeline[k][2]] += 1
+        found.append((j, best[2], unique[best[1]][1], f"{best[0]:.2f}"))
+        used[j:best[2]] = [True] * (best[2] - j)
         j = best[2]
-    out += [(s, text) for n, (s, _, text) in enumerate(segments) if covered[n] < len(plain(text).split()) / 2]
-    return sorted(out)
+
+    spots: list[int | None] = [None] * len(found)
+    order = SequenceMatcher(None, [line for _, line in full], [line for *_, line, _ in found], autojunk=False)
+    for a, b, size in order.get_matching_blocks():
+        spots[b:b + size] = range(a, a + size)
+    out: list[Placed] = [(timeline[j][0], line, spot, how) for (j, _, line, how), spot in zip(found, spots)]
+    steps = [b[0] - a[0] for a, b in zip(out, out[1:]) if None not in (a[2], b[2]) and b[2] == a[2] + 1]
+    step = round(median(steps)) if steps else 4000
+
+    def fill(first: int, last: int, lo: int, hi: int, since: int, until: int | None) -> None:
+        """Lyric lines first..last-1 belong to the words lo..hi-1, between the times since and until (None: the end)."""
+        if first >= last:
+            return
+        fits = [(*fit, j) for j in range(lo, hi) if (fit := best_at(j, full[first:last], hi, 0.6))]
+        if fits:
+            fit, i, end, j = max(fits, key=lambda f: f[0])
+            out.append((timeline[j][0], full[first + i][1], first + i, f"{fit:.2f} by order"))
+            used[j:end] = [True] * (end - j)
+            fill(first, first + i, lo, j, since, timeline[j][0])
+            fill(first + i + 1, last, end, hi, timeline[j][0], until)
+        elif until is not None:
+            count = last - first
+            begin = timeline[lo][0] if lo < hi else max(since + step, until - count * step)
+            if count > 2 or until - begin < 1000 * count:  # a longer part was more likely left out by the singer
+                return log.debug("not sung, or not heard: %s", [line for _, line in full[first:last]])
+            out.extend((begin + (until - begin) * k // count, full[first + k][1], first + k, "estimated") for k in range(count))
+            used[lo:hi] = [True] * (hi - lo)
+
+    if found and spots[0] is not None:
+        fill(0, spots[0], 0, found[0][0], -step, timeline[found[0][0]][0])
+    for (a, spot), (b, following) in zip(zip(found, spots), zip(found[1:], spots[1:])):
+        if spot is not None and following is not None:
+            fill(spot + 1, following, a[1], b[0], timeline[a[0]][0], timeline[b[0]][0])
+            if set(range(spot, following)) <= {n for _, _, n, _ in out}:
+                used[a[1]:b[0]] = [True] * (b[0] - a[1])
+    if found and spots[-1] is not None:
+        fill(spots[-1] + 1, len(full), found[-1][1], len(words), timeline[found[-1][0]][0], None)
+
+    for n, (s, _, text) in enumerate(segments):
+        mine = [used[k] for k, (*_, owner) in enumerate(timeline) if owner == n]
+        if sum(mine) < len(mine) / 2:
+            out.append((s, text, None, "as heard"))
+    return sorted(out, key=lambda line: line[0])
+
+
+def guided(segments: list[tuple[int, int, str]], lyrics: list[str]) -> list[tuple[int, str]]:
+    """Timed lines from what Whisper heard, written as the lyric lines they belong to."""
+    placed = place(segments, lyrics)
+    for ms, text, _, how in placed:
+        log.debug("%6.1f %-13s %s", ms / 1000, how, text)
+    log.info("%d lines written, %d of them estimated, %d as heard; the lyrics have %d", len(placed),
+             sum(how == "estimated" for *_, how in placed), sum(how == "as heard" for *_, how in placed),
+             sum(bool(plain(line)) for line in lyrics))
+    return [line[:2] for line in placed]
 
 
 def listen(path: Path, duration: float, ffmpeg: str, model: str) -> list[str]:
@@ -178,6 +252,7 @@ def queries(stem: str, lines: list[str]) -> list[str]:
 
 def fetch(url: str, token: str = "") -> str:
     request = urllib.request.Request(url, headers={"User-Agent": APP_NAME} | ({"Authorization": f"Bearer {token}"} if token else {}))
+    log.debug("GET %s", unquote(url))
     for last in (False, False, True):
         try:
             with urllib.request.urlopen(request, timeout=20) as reply:
@@ -186,6 +261,7 @@ def fetch(url: str, token: str = "") -> str:
             if e.code != 429 or last:
                 raise
             wait = e.headers.get("Retry-After") or ""
+            log.warning("Too many requests, waiting: %s", unquote(url))
             time.sleep(min(int(wait), 20) if wait.isdigit() else 3)  # too many requests
     return ""
 
